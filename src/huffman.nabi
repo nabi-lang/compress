@@ -1,0 +1,101 @@
+// Canonical Huffman decode tables (RFC 1951 3.2.2), read LSB first.
+//
+// A table is a primary level indexed by the next `bits` input bits and,
+// for codes longer than that, subtables after it. An entry is
+// `len << 16 | sym` (len 1..15; 0: no code has these bits), or a link
+// `LINK | sub << 16 | offset` to a subtable indexed by the next `sub`
+// bits.
+
+pub(pkg) const LINK: u32 = 0x80000000u32;
+
+/// Why a set of code lengths makes no code.
+pub(pkg) enum Bad {
+    Over,
+    Incomplete,
+}
+
+/// `v` with its low `n` bits reversed.
+pub(pkg) fn reverse(v: u32, n: u32) -> u32 {
+    let r = 0u32;
+    for k in 0..n { r = (r << 1) | ((v >> k) & 1u32); }
+    r
+}
+
+/// The decode table of `lens` (`lens[s]`: the code length of symbol `s`,
+/// 0 if unused) with a primary level of `bits` bits. An incomplete
+/// code is taken only when `partial` and it is a single code of length
+/// 1, or no code at all, as zlib does for literal and distance codes.
+pub(pkg) fn build(lens: List<u32>, bits: u32, partial: bool) throws (Bad) -> List<u32> {
+    let count: List<u32> = List::filled(16, 0u32);
+    for l in lens { count[l as usize] += 1; }
+    count[0] = 0;
+    let left = 1i64;
+    for l in 1..16 {
+        left = left * 2 - count[l] as i64;
+        if left < 0 { throw Bad::Over; }
+    }
+    if left > 0 {
+        let total = lens.len() as u32;
+        let used = total - lens.iter().filter(|l| l == 0u32).count() as u32;
+        if !partial || used > 1 { throw Bad::Incomplete; }
+    }
+    // First canonical code of each length.
+    let next: List<u32> = List::filled(16, 0u32);
+    let code = 0u32;
+    for l in 1..16 {
+        code = (code + count[l - 1]) << 1;
+        next[l] = code;
+    }
+    // Subtable sizes: the longest overhang past `bits` per prefix.
+    let psize = 1usize << (bits as usize);
+    let pmask = (psize - 1) as u32;
+    let sub: List<u32> = List::filled(psize, 0u32);
+    let codes: List<u32> = List::filled(lens.len(), 0u32);
+    for s in 0..lens.len() {
+        let l = lens[s];
+        if l == 0 { continue; }
+        let r = reverse(next[l as usize], l);
+        next[l as usize] += 1;
+        codes[s] = r;
+        if l > bits {
+            let p = (r & pmask) as usize;
+            if l - bits > sub[p] { sub[p] = l - bits; }
+        }
+    }
+    let size = psize;
+    let t: List<u32> = List::filled(psize, 0u32);
+    for p in 0..psize {
+        if sub[p] > 0 {
+            t[p] = LINK | (sub[p] << 16) | (size as u32);
+            size += 1usize << (sub[p] as usize);
+        }
+    }
+    if size > psize { for _ in psize..size { t.push(0u32); } }
+    for s in 0..lens.len() {
+        let l = lens[s];
+        if l == 0 { continue; }
+        let r = codes[s];
+        if l <= bits {
+            let e = (l << 16) | (s as u32);
+            let j = r as usize;
+            let step = 1usize << (l as usize);
+            while j < psize {
+                t[j] = e;
+                j += step;
+            }
+        } else {
+            let link = t[(r & pmask) as usize];
+            let sb = (link >> 16) & 0xffu32;
+            let off = (link & 0xffffu32) as usize;
+            let e = ((l - bits) << 16) | (s as u32);
+            let j = (r >> bits) as usize;
+            let step = 1usize << ((l - bits) as usize);
+            let end = 1usize << (sb as usize);
+            while j < end {
+                t[off + j] = e;
+                j += step;
+            }
+        }
+    }
+    t
+}

@@ -1,0 +1,680 @@
+// The encoder: LZ77 over a 32 KiB window with hash chains, then
+// Huffman blocks (RFC 1951). Input comes in pieces; `process` codes
+// what has enough lookahead and keeps the rest.
+//
+// Levels follow zlib's table: 1-3 match greedily, 4-9 defer a match by
+// one byte when the next one is longer (lazy matching), with longer
+// chains and later cutoffs as the level rises. Each block is written
+// stored, with the fixed code or with its own code, whichever is
+// shortest.
+
+use pkg::bytes;
+
+const WINDOW: usize = 32768;
+const WMASK: u64 = 32767;
+const HASH_BITS: u32 = 15;
+const HASH: usize = 32768;
+const MIN: usize = 3;
+const MAX: usize = 258;
+/// The farthest match: the window less the lookahead, as zlib.
+const MAX_DIST: usize = 32506;
+/// Symbols in a block before it is written.
+const BLOCK_SYMS: usize = 32768;
+/// Input bytes a block may span.
+const BLOCK_SPAN: usize = 262144;
+/// A 3-byte match farther than this is not worth its distance code.
+const TOO_FAR: usize = 4096;
+const STORED_MAX: usize = 65535;
+
+const LBASE: [u32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LEXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DBASE: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const DEXTRA: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+const CLORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// The length code (0..28) of each match length 0..258.
+const fn len_codes() -> [u8; 259] {
+    let t: [u8; 259] = [0u8; 259];
+    for k in 0usize..29 {
+        let lo = LBASE[k] as usize;
+        let hi = if k == 28 { 258usize } else { lo + (1usize << (LEXTRA[k] as usize)) - 1 };
+        for l in lo..hi + 1 {
+            if l <= 258 { t[l] = k as u8; }
+        }
+    }
+    t
+}
+
+/// The distance code of `d - 1` for `d <= 256` (entries 0..255), and of
+/// `(d - 1) >> 7` above (entries 256..511).
+const fn dist_codes() -> [u8; 512] {
+    let t: [u8; 512] = [0u8; 512];
+    for k in 0usize..30 {
+        let lo = DBASE[k] as usize;
+        let hi = lo + (1usize << (DEXTRA[k] as usize)) - 1;
+        for d in lo..hi + 1 {
+            if d <= 256 { t[d - 1] = k as u8; } else { t[256 + ((d - 1) >> 7)] = k as u8; }
+        }
+    }
+    t
+}
+
+const LCODE: [u8; 259] = len_codes();
+const DCODE: [u8; 512] = dist_codes();
+
+fn dist_code(d: usize) -> usize {
+    if d <= 256 { DCODE[d - 1] as usize } else { DCODE[256 + ((d - 1) >> 7)] as usize }
+}
+
+/// One row of the level table.
+struct Config {
+    /// Shorten the chain to a quarter once a match this long is held.
+    good: usize;
+    /// Greedy levels: insert the bytes of matches up to this long.
+    /// Lazy levels: look for a better match only below this length.
+    lazy: usize;
+    /// Stop searching at a match this long.
+    nice: usize;
+    /// Candidates tried per position.
+    chain: usize;
+    greedy: bool;
+}
+
+fn config(level: u32) -> Config {
+    match level {
+        1 => Config { good: 4, lazy: 4, nice: 8, chain: 4, greedy: true },
+        2 => Config { good: 4, lazy: 5, nice: 16, chain: 8, greedy: true },
+        3 => Config { good: 4, lazy: 6, nice: 32, chain: 32, greedy: true },
+        4 => Config { good: 4, lazy: 4, nice: 16, chain: 16, greedy: false },
+        5 => Config { good: 8, lazy: 16, nice: 32, chain: 32, greedy: false },
+        6 => Config { good: 8, lazy: 16, nice: 128, chain: 128, greedy: false },
+        7 => Config { good: 8, lazy: 32, nice: 128, chain: 256, greedy: false },
+        8 => Config { good: 32, lazy: 128, nice: 258, chain: 1024, greedy: false },
+        _ => Config { good: 32, lazy: 258, nice: 258, chain: 4096, greedy: false },
+    }
+}
+
+/// LSB-first bit output.
+pub(pkg) struct Bits {
+    pub(pkg) out: List<u8>;
+    acc: u64;
+    n: u32;
+}
+
+impl Bits {
+    pub(pkg) fn new() -> Bits { Bits { out: List::new(), acc: 0, n: 0 } }
+
+    fn put(ref self, v: u32, k: u32) {
+        self.acc = self.acc | ((v as u64) << (self.n as u64));
+        self.n += k;
+        if self.n >= 32 {
+            let a = self.acc;
+            self.out.push((a & 0xffu64) as u8);
+            self.out.push(((a >> 8) & 0xffu64) as u8);
+            self.out.push(((a >> 16) & 0xffu64) as u8);
+            self.out.push(((a >> 24) & 0xffu64) as u8);
+            self.acc = a >> 32;
+            self.n -= 32;
+        }
+    }
+
+    /// Pad to a byte boundary with zero bits and write out what is held.
+    fn align(ref self) {
+        while self.n > 0 {
+            self.out.push((self.acc & 0xffu64) as u8);
+            self.acc = self.acc >> 8;
+            self.n = if self.n >= 8 { self.n - 8 } else { 0 };
+        }
+        self.acc = 0;
+    }
+}
+
+/// The deflate encoder's state.
+pub(pkg) struct Deflater {
+    cfg: Config;
+    level: u32;
+    /// Input: the window before `done`, the bytes still to code after.
+    buf: List<u8>;
+    /// Stream position of `buf[0]`.
+    boff: u64;
+    /// `buf` index of the first byte not yet coded.
+    done: usize;
+    /// Chains of stream positions (+1; 0 is none).
+    head: List<u64>;
+    prev: List<u64>;
+    /// The current block's symbols, and where its input starts.
+    syms: List<u32>;
+    block_start: usize;
+    /// Lazy matching across `process` calls.
+    prev_len: usize;
+    prev_dist: usize;
+    pending: bool;
+    pub(pkg) bits: Bits;
+    fixed_ll: List<u32>;
+    fixed_lc: List<u32>;
+    fixed_dl: List<u32>;
+    fixed_dc: List<u32>;
+}
+
+impl Deflater {
+    pub(pkg) fn new(level: u32) -> Deflater {
+        let fl: List<u32> = List::from_fn(288, |i| if i < 144 { 8u32 } else if i < 256 { 9u32 } else if i < 280 { 7u32 } else { 8u32 });
+        let fd: List<u32> = List::filled(30, 5u32);
+        Deflater {
+            cfg: config(level),
+            level,
+            buf: List::new(),
+            boff: 0,
+            done: 0,
+            head: if level == 0 { List::new() } else { List::filled(HASH, 0u64) },
+            prev: if level == 0 { List::new() } else { List::filled(WINDOW, 0u64) },
+            syms: List::new(),
+            block_start: 0,
+            prev_len: MIN - 1,
+            prev_dist: 0,
+            pending: false,
+            bits: Bits::new(),
+            fixed_lc: codes(fl),
+            fixed_ll: fl,
+            fixed_dc: codes(fd),
+            fixed_dl: fd,
+        }
+    }
+
+    /// Prime the window with a preset dictionary.
+    pub(pkg) fn dictionary(ref self, dict: Slice<u8>) {
+        let from = if dict.len() > WINDOW { dict.len() - WINDOW } else { 0 };
+        bytes::append(self.buf, dict[from:dict.len()]);
+        if self.level > 0 {
+            let i = 0usize;
+            while i + MIN <= self.buf.len() {
+                _ = self.insert(i);
+                i += 1;
+            }
+        }
+        self.done = self.buf.len();
+        self.block_start = self.done;
+    }
+
+    /// Take `data` in.
+    pub(pkg) fn push(ref self, data: Slice<u8>) { bytes::append(self.buf, data); }
+
+    /// Take `data` as the whole input, without a copy; only before any
+    /// other input.
+    pub(pkg) fn whole(ref self, data: List<u8>) { self.buf = data; }
+
+    /// Bytes taken in and not yet coded.
+    pub(pkg) fn buffered(self) -> usize { self.buf.len() - self.done }
+
+    /// Code the input. Unless `last`, keep a lookahead and leave the
+    /// current block open; `flush` ends it and aligns the output to a
+    /// byte (an empty stored block, as zlib's sync flush). `last` ends
+    /// the stream.
+    pub(pkg) fn process(ref self, flush: bool, last: bool) {
+        let end = self.buf.len();
+        let limit = if last || flush { end } else if end > MAX { end - MAX } else { 0 };
+        if self.level == 0 {
+            self.done = limit;
+            if !last && self.done > self.block_start { self.block(false); }
+        } else if self.cfg.greedy {
+            self.greedy(limit);
+        } else {
+            self.lazy(limit, last || flush);
+        }
+        if last {
+            self.block(true);
+            self.bits.align();
+        } else if flush {
+            if self.done > self.block_start || !self.syms.is_empty() { self.block(false); }
+            // Empty stored block: 3 header bits, pad, 00 00 ff ff.
+            self.bits.put(0, 3);
+            self.bits.align();
+            for b in [0u8, 0, 255, 255] { self.bits.out.push(b); }
+        }
+        self.compact();
+    }
+
+    /// Drop input no longer needed as history or for a stored block.
+    fn compact(ref self) {
+        let keep = if self.done > WINDOW { self.done - WINDOW } else { 0 };
+        let cut = keep.min(self.block_start);
+        if cut < 262144 { return; }
+        _ = self.buf.drain(0..cut);
+        self.boff += cut as u64;
+        self.done -= cut;
+        self.block_start -= cut;
+    }
+
+    fn hash(self, i: usize) -> usize {
+        let d = self.buf;
+        let v = (d[i] as u32) | ((d[i + 1] as u32) << 8) | ((d[i + 2] as u32) << 16);
+        (v.wrapping_mul(0x9e3779b1u32) >> (32 - HASH_BITS)) as usize
+    }
+
+    /// Insert position `i` into its chain; the chain's previous head.
+    fn insert(ref self, i: usize) -> u64 {
+        let h = self.hash(i);
+        let p = self.boff + i as u64 + 1;
+        let old = self.head[h];
+        self.prev[(p & WMASK) as usize] = old;
+        self.head[h] = p;
+        old
+    }
+
+    /// The longest match at `i` along the chain from `cand`, at least
+    /// `best + 1` long to count: (length, distance), (0, 0) for none.
+    fn longest(self, i: usize, cand: u64, best: usize, chain: usize) -> (usize, usize) {
+        let d = self.buf;
+        let n = d.len();
+        let limit = (n - i).min(MAX);
+        if limit < MIN || best >= limit { return (0, 0); }
+        let nice = self.cfg.nice.min(limit);
+        let here = self.boff + i as u64 + 1;
+        let bdist = 0usize;
+        let found = best;
+        let steps = chain;
+        while cand > 0 && steps > 0 {
+            if cand >= here { break; }
+            let dist = (here - cand) as usize;
+            if dist > MAX_DIST { break; }
+            let c = i - dist;
+            if d[c + found] == d[i + found] && d[c] == d[i] && d[c + 1] == d[i + 1] {
+                let k = 2usize;
+                while k < limit && d[c + k] == d[i + k] { k += 1; }
+                if k > found {
+                    found = k;
+                    bdist = dist;
+                    if k >= nice { break; }
+                }
+            }
+            let p = self.prev[(cand & WMASK) as usize];
+            if p >= cand { break; }
+            cand = p;
+            steps -= 1;
+        }
+        if bdist > 0 && found >= MIN { (found, bdist) } else { (0, 0) }
+    }
+
+    fn literal(ref self, b: u8) {
+        self.syms.push(b as u32);
+    }
+
+    fn matched(ref self, len: usize, dist: usize) {
+        self.syms.push((1u32 << 31) | ((len as u32) << 16) | (dist as u32));
+    }
+
+    /// End the block if it is full; called at a symbol boundary.
+    fn maybe_block(ref self, at: usize) {
+        if self.syms.len() >= BLOCK_SYMS || at - self.block_start >= BLOCK_SPAN {
+            let keep = self.done;
+            self.done = at;
+            self.block(false);
+            self.done = keep;
+        }
+    }
+
+    fn greedy(ref self, limit: usize) {
+        let n = self.buf.len();
+        let i = self.done;
+        while i < limit {
+            if i + MIN > n {
+                let c = self.buf[i];
+                self.literal(c);
+                i += 1;
+                continue;
+            }
+            let cand = self.insert(i);
+            let (len, dist) = self.longest(i, cand, MIN - 1, self.cfg.chain);
+            if len >= MIN && !(len == MIN && dist > TOO_FAR) {
+                self.matched(len, dist);
+                let stop = i + len;
+                if len <= self.cfg.lazy {
+                    let k = i + 1;
+                    while k < stop && k + MIN <= n {
+                        _ = self.insert(k);
+                        k += 1;
+                    }
+                }
+                i = stop;
+            } else {
+                let c = self.buf[i];
+                self.literal(c);
+                i += 1;
+            }
+            self.maybe_block(i);
+        }
+        self.done = i.max(self.done);
+    }
+
+    fn lazy(ref self, limit: usize, ending: bool) {
+        let n = self.buf.len();
+        let i = self.done;
+        while i < limit {
+            let cur_len = MIN - 1;
+            let cur_dist = 0usize;
+            if i + MIN <= n {
+                let cand = self.insert(i);
+                if cand > 0 && self.prev_len < self.cfg.lazy {
+                    let chain = if self.prev_len >= self.cfg.good { self.cfg.chain / 4 + 1 } else { self.cfg.chain };
+                    let (l, d) = self.longest(i, cand, self.prev_len.max(MIN - 1), chain);
+                    if l >= MIN {
+                        cur_len = l;
+                        cur_dist = d;
+                        if l == MIN && d > TOO_FAR { cur_len = MIN - 1; }
+                    }
+                }
+            }
+            if self.pending && self.prev_len >= MIN && cur_len <= self.prev_len {
+                // The match at i - 1 stands.
+                let len = self.prev_len;
+                let pd = self.prev_dist;
+                self.matched(len, pd);
+                let stop = i - 1 + len;
+                let k = i + 1;
+                while k < stop && k + MIN <= n {
+                    _ = self.insert(k);
+                    k += 1;
+                }
+                i = stop;
+                self.pending = false;
+                self.prev_len = MIN - 1;
+                self.maybe_block(i);
+                continue;
+            }
+            if self.pending {
+                let c = self.buf[i - 1];
+                self.literal(c);
+                self.maybe_block(i);
+            }
+            self.pending = true;
+            self.prev_len = cur_len;
+            self.prev_dist = cur_dist;
+            i += 1;
+        }
+        if ending && self.pending {
+            let c = self.buf[i - 1];
+            self.literal(c);
+            self.pending = false;
+            self.prev_len = MIN - 1;
+        }
+        // A pending byte (i - 1) is coded on the next call.
+        self.done = i.max(self.done);
+    }
+
+    /// Write the symbols since `block_start` as one block.
+    fn block(ref self, last: bool) {
+        let raw = self.buf[self.block_start:self.done];
+        let syms = self.syms;
+        if self.level == 0 {
+            self.stored(raw, last);
+        } else {
+            let lf: List<u32> = List::filled(286, 0u32);
+            let df: List<u32> = List::filled(30, 0u32);
+            let extra = 0u64;
+            for s in syms {
+                if s < (1u32 << 31) {
+                    lf[s as usize] += 1;
+                } else {
+                    let k = LCODE[((s >> 16) & 0x7fffu32) as usize] as usize;
+                    let j = dist_code((s & 0xffffu32) as usize);
+                    lf[257 + k] += 1;
+                    df[j] += 1;
+                    extra += (LEXTRA[k] + DEXTRA[j]) as u64;
+                }
+            }
+            lf[256] = 1;
+            let ll = lengths(lf, 15);
+            let dl = lengths(df, 15);
+            // At least one distance code, as zlib writes.
+            if dl.iter().all(|v| v == 0u32) { dl[0] = 1; }
+            let hdr = header(ll, dl);
+            let dyn_bits = 3 + hdr.bits + extra + cost(lf, ll) + cost(df, dl);
+            let fix_bits = 3 + extra + cost(lf, self.fixed_ll) + cost(df, self.fixed_dl);
+            let chunks = (raw.len() + STORED_MAX - 1) / STORED_MAX;
+            let st_bits = if chunks == 0 { 3u64 + 7 + 32 } else { (chunks as u64) * (3 + 7 + 32) + 8 * raw.len() as u64 };
+            if st_bits < dyn_bits && st_bits < fix_bits {
+                self.stored(raw, last);
+            } else if fix_bits <= dyn_bits {
+                self.bits.put(if last { 1u32 } else { 0u32 }, 1);
+                self.bits.put(1, 2);
+                let (a, b, c, d) = (self.fixed_lc, self.fixed_ll, self.fixed_dc, self.fixed_dl);
+                self.symbols(syms, a, b, c, d);
+            } else {
+                self.bits.put(if last { 1u32 } else { 0u32 }, 1);
+                self.bits.put(2, 2);
+                self.write_header(hdr);
+                self.symbols(syms, codes(ll), ll, codes(dl), dl);
+            }
+        }
+        self.syms = List::new();
+        self.block_start = self.done;
+    }
+
+    fn stored(ref self, raw: Slice<u8>, last: bool) {
+        let at = 0usize;
+        loop {
+            let k = (raw.len() - at).min(STORED_MAX);
+            let fin = last && at + k == raw.len();
+            self.bits.put(if fin { 1u32 } else { 0u32 }, 1);
+            self.bits.put(0, 2);
+            self.bits.align();
+            let o = self.bits.out;
+            o.push((k & 0xff) as u8);
+            o.push((k >> 8) as u8);
+            o.push((!k & 0xff) as u8);
+            o.push(((!k >> 8) & 0xff) as u8);
+            bytes::append(o, raw[at:at + k]);
+            at += k;
+            if at >= raw.len() { break; }
+        }
+    }
+
+    fn write_header(ref self, h: Header) {
+        self.bits.put((h.hlit - 257) as u32, 5);
+        self.bits.put((h.hdist - 1) as u32, 5);
+        self.bits.put((h.hclen - 4) as u32, 4);
+        for k in 0..h.hclen { self.bits.put(h.cl[CLORDER[k]], 3); }
+        let cc = codes(h.cl);
+        for k in 0..h.rle.len() {
+            let v = h.rle[k] as usize;
+            self.bits.put(cc[v], h.cl[v]);
+            if v == 16 {
+                self.bits.put(h.extra[k], 2);
+            } else if v == 17 {
+                self.bits.put(h.extra[k], 3);
+            } else if v == 18 {
+                self.bits.put(h.extra[k], 7);
+            }
+        }
+    }
+
+    fn symbols(ref self, syms: List<u32>, lc: List<u32>, ll: List<u32>, dc: List<u32>, dl: List<u32>) {
+        for s in syms {
+            if s < (1u32 << 31) {
+                self.bits.put(lc[s as usize], ll[s as usize]);
+            } else {
+                let len = (s >> 16) & 0x7fffu32;
+                let dist = s & 0xffffu32;
+                let k = LCODE[len as usize] as usize;
+                self.bits.put(lc[257 + k], ll[257 + k]);
+                if LEXTRA[k] > 0 { self.bits.put(len - LBASE[k], LEXTRA[k]); }
+                let j = dist_code(dist as usize);
+                self.bits.put(dc[j], dl[j]);
+                if DEXTRA[j] > 0 { self.bits.put(dist - DBASE[j], DEXTRA[j]); }
+            }
+        }
+        self.bits.put(lc[256], ll[256]);
+    }
+}
+
+/// A dynamic block's code-length header.
+struct Header {
+    hlit: usize;
+    hdist: usize;
+    hclen: usize;
+    cl: List<u32>;
+    rle: List<u32>;
+    extra: List<u32>;
+    bits: u64;
+}
+
+/// Bits of `freq` coded with `len`.
+fn cost(freq: List<u32>, len: List<u32>) -> u64 {
+    let c = 0u64;
+    for i in 0..freq.len() { c += (freq[i] as u64) * (len[i] as u64); }
+    c
+}
+
+fn header(ll: List<u32>, dl: List<u32>) -> Header {
+    let hlit = trim(ll, 257);
+    let hdist = trim(dl, 1);
+    let seq: List<u32> = List::with_capacity(hlit + hdist);
+    for i in 0..hlit { seq.push(ll[i]); }
+    for i in 0..hdist { seq.push(dl[i]); }
+    let rle: List<u32> = List::new();
+    let extra: List<u32> = List::new();
+    let i = 0usize;
+    while i < seq.len() {
+        let v = seq[i];
+        let run = 1usize;
+        while i + run < seq.len() && seq[i + run] == v { run += 1; }
+        if v == 0 && run >= 3 {
+            let r = run.min(138);
+            if r >= 11 {
+                rle.push(18);
+                extra.push((r - 11) as u32);
+            } else {
+                rle.push(17);
+                extra.push((r - 3) as u32);
+            }
+            i += r;
+        } else if v != 0 && run >= 4 {
+            rle.push(v);
+            extra.push(0);
+            let r = (run - 1).min(6);
+            rle.push(16);
+            extra.push((r - 3) as u32);
+            i += r + 1;
+        } else {
+            rle.push(v);
+            extra.push(0);
+            i += 1;
+        }
+    }
+    let cf: List<u32> = List::filled(19, 0u32);
+    for v in rle { cf[v as usize] += 1; }
+    let cl = lengths(cf, 7);
+    let hclen = 19usize;
+    while hclen > 4 && cl[CLORDER[hclen - 1]] == 0 { hclen -= 1; }
+    let bits = 14u64 + 3 * hclen as u64;
+    for k in 0..rle.len() {
+        let v = rle[k] as usize;
+        bits += cl[v] as u64;
+        if v == 16 { bits += 2; } else if v == 17 { bits += 3; } else if v == 18 { bits += 7; }
+    }
+    Header { hlit, hdist, hclen, cl, rle, extra, bits }
+}
+
+fn trim(l: List<u32>, min: usize) -> usize {
+    let n = l.len();
+    while n > min && l[n - 1] == 0 { n -= 1; }
+    n
+}
+
+/// Huffman code lengths for `freq`, none longer than `limit`.
+pub(pkg) fn lengths(freq: List<u32>, limit: u32) -> List<u32> {
+    let n = freq.len();
+    let out: List<u32> = List::filled(n, 0u32);
+    let used: List<usize> = List::new();
+    for i in 0..n {
+        if freq[i] > 0 { used.push(i); }
+    }
+    if used.is_empty() { return out; }
+    if used.len() == 1 {
+        out[used[0]] = 1;
+        return out;
+    }
+    // By frequency, then symbol, so the result is deterministic.
+    used.sort_by(|a, b| if freq[a] != freq[b] { freq[a].cmp(freq[b]) } else { a.cmp(b) });
+    // Two-queue Huffman: leaves in order, then merged nodes in order.
+    let m = used.len();
+    let weight: List<u64> = List::with_capacity(2 * m);
+    let parent: List<usize> = List::filled(2 * m, 0usize);
+    for s in used { weight.push(freq[s] as u64); }
+    let leaf = 0usize;
+    let node = m;
+    for _ in 0..m - 1 {
+        let a = take(weight, ref leaf, ref node, m);
+        let b = take(weight, ref leaf, ref node, m);
+        weight.push(weight[a] + weight[b]);
+        let id = weight.len() - 1;
+        parent[a] = id;
+        parent[b] = id;
+    }
+    let root = weight.len() - 1;
+    let depth: List<u32> = List::filled(weight.len(), 0u32);
+    let k = root;
+    while k > 0 {
+        k -= 1;
+        depth[k] = depth[parent[k]] + 1;
+    }
+    let maxd = 0u32;
+    let count: List<u32> = List::filled(64, 0u32);
+    for i in 0..m {
+        count[depth[i] as usize] += 1;
+        maxd = maxd.max(depth[i]);
+    }
+    // JPEG Annex K.3: move codes up from the overlong lengths.
+    let i = maxd as usize;
+    while i > limit as usize {
+        while count[i] > 0 {
+            let j = i - 2;
+            while count[j] == 0 { j -= 1; }
+            count[i] -= 2;
+            count[i - 1] += 1;
+            count[j + 1] += 2;
+            count[j] -= 1;
+        }
+        i -= 1;
+    }
+    // Shortest codes to the most frequent symbols.
+    let s = m;
+    for len in 1..(limit as usize) + 1 {
+        for _ in 0..count[len] {
+            s -= 1;
+            out[used[s]] = len as u32;
+        }
+    }
+    out
+}
+
+/// The lighter of the next leaf and the next merged node.
+fn take(w: List<u64>, ref leaf: usize, ref node: usize, m: usize) -> usize {
+    if leaf < m && (node >= w.len() || w[leaf] <= w[node]) {
+        leaf += 1;
+        leaf - 1
+    } else {
+        node += 1;
+        node - 1
+    }
+}
+
+/// Canonical codes, bit-reversed for LSB-first output.
+pub(pkg) fn codes(len: List<u32>) -> List<u32> {
+    let count: List<u32> = List::filled(16, 0u32);
+    for l in len { if l > 0 { count[l as usize] += 1; } }
+    let next: List<u32> = List::filled(16, 0u32);
+    let code = 0u32;
+    for b in 1..16 {
+        code = (code + count[b - 1]) << 1;
+        next[b] = code;
+    }
+    let out: List<u32> = List::filled(len.len(), 0u32);
+    for i in 0..len.len() {
+        let l = len[i];
+        if l == 0 { continue; }
+        out[i] = pkg::huffman::reverse(next[l as usize], l);
+        next[l as usize] += 1;
+    }
+    out
+}

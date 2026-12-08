@@ -1,0 +1,183 @@
+// The streaming halves shared by the three formats: a decoder that
+// pulls compressed input from a `Read`, and an encoder that pushes
+// compressed output to a `Write`.
+
+use pkg::adler::Adler32;
+use pkg::bytes;
+use pkg::error::CompressError;
+use pkg::inflate::{GZIP, Inflater, RAW, Step, ZLIB};
+use pkg::lz::Deflater;
+use core::convert::AsBytes;
+use core::hash::Crc32;
+use core::io::IoError;
+
+/// Compressed bytes read at a time.
+const IN_CHUNK: usize = 32768;
+/// Input bytes taken before they are coded.
+const OUT_CHUNK: usize = 131072;
+
+/// Decoder state over any `Read`.
+pub(pkg) struct Pull {
+    pub(pkg) inf: Inflater;
+    /// First output byte not yet handed out.
+    start: usize;
+    chunk: List<u8>;
+    /// The source has ended.
+    dry: bool;
+    /// A decode error: every later read repeats it.
+    failed: CompressError | none;
+}
+
+impl Pull {
+    pub(pkg) fn new(format: u8, limit: u64, dict: List<u8>) -> Pull {
+        let inf = Inflater::new(format, limit, dict);
+        Pull { inf, start: 0, chunk: List::filled(IN_CHUNK, 0u8), dry: false, failed: none }
+    }
+
+    /// Read decoded bytes into `buf` from the stream `r`.
+    pub(pkg) fn read<R: Read>(ref self, ref r: R, buf: SliceMut<u8>) throws (IoError) -> usize {
+        if buf.len() == 0 { return 0; }
+        loop {
+            if self.start < self.inf.skip { self.start = self.inf.skip; }
+            let have = self.inf.out.len() - self.start;
+            if have > 0 {
+                let k = have.min(buf.len());
+                buf[0:k].copy_from_slice(self.inf.out[self.start:self.start + k]);
+                self.start += k;
+                self.start = self.inf.compact(self.start);
+                return k;
+            }
+            // Output made before an error goes out first.
+            if let e = self.failed { throw e.to_io(); }
+            if self.inf.done() { return 0; }
+            let step = try self.inf.run(buf.len().max(4096)) catch e {
+                self.failed = e;
+                continue;
+            };
+            if step == Step::Input {
+                if self.dry {
+                    let e = CompressError::new(pkg::ErrorKind::Truncated, self.inf.total, "the input ends before the stream does");
+                    self.failed = e;
+                    throw e.to_io();
+                }
+                let n = try r.read(self.chunk[0:IN_CHUNK]);
+                if n == 0 { self.dry = true; }
+                self.inf.feed(self.chunk[0:n], n == 0);
+            }
+        }
+    }
+}
+
+/// Encoder state over any `Write`.
+pub(pkg) struct Push {
+    def: Deflater;
+    format: u8;
+    adler: Adler32;
+    crc: Crc32;
+    size: u64;
+    finished: bool;
+}
+
+impl Push {
+    /// `head`: the frame header, written before the first block.
+    pub(pkg) fn new(format: u8, level: u32, head: List<u8>, dict: List<u8>) -> Push {
+        let def = Deflater::new(level);
+        if dict.len() > 0 { def.dictionary(dict[0:dict.len()]); }
+        bytes::append(def.bits.out, head[0:head.len()]);
+        Push { def, format, adler: Adler32::new(), crc: Crc32::new(), size: 0, finished: false }
+    }
+
+    fn take(ref self, data: Slice<u8>) {
+        if self.format == ZLIB {
+            self.adler.update(data);
+        } else if self.format == GZIP {
+            self.crc.update(data);
+        }
+        self.size += data.len() as u64;
+        self.def.push(data);
+    }
+
+    /// Hand the finished output bytes to `w`.
+    fn drain<W: Write>(ref self, ref w: W) throws (IoError) {
+        let o = self.def.bits.out;
+        if o.is_empty() { return; }
+        try w.write_all(o);
+        o.clear();
+    }
+
+    pub(pkg) fn write<W: Write, B: AsBytes>(ref self, ref w: W, buf: B) throws (IoError) -> usize {
+        if self.finished { throw IoError::new(core::io::IoErrorKind::Other, "write after finish"); }
+        let b = buf.byte_slice();
+        self.take(b);
+        if self.def.buffered() >= OUT_CHUNK {
+            self.def.process(false, false);
+            try self.drain(ref w);
+        }
+        b.len()
+    }
+
+    /// Code everything taken so far, align to a byte and flush `w`.
+    pub(pkg) fn flush<W: Write>(ref self, ref w: W) throws (IoError) {
+        if !self.finished {
+            self.def.process(true, false);
+            try self.drain(ref w);
+        }
+        try w.flush();
+    }
+
+    /// End the stream: last block, trailer, flush.
+    pub(pkg) fn finish<W: Write>(ref self, ref w: W) throws (IoError) {
+        if self.finished { return; }
+        self.def.process(false, true);
+        trailer(self.def.bits.out, self.format, self.adler.finish(), self.crc.finish(), self.size);
+        try self.drain(ref w);
+        try w.flush();
+        self.finished = true;
+    }
+}
+
+/// The frame trailer.
+pub(pkg) fn trailer(out: List<u8>, format: u8, adler: u32, crc: u32, size: u64) {
+    if format == ZLIB {
+        bytes::put_be32(out, adler);
+    } else if format == GZIP {
+        bytes::put_le32(out, crc);
+        bytes::put_le32(out, (size & 0xffffffffu64) as u32);
+    }
+}
+
+/// Decode all of `data` in one go; with `exact`, bytes after the
+/// stream are an error.
+pub(pkg) fn decode_all(format: u8, data: List<u8>, limit: u64, dict: List<u8>, exact: bool) throws (CompressError) -> List<u8> {
+    let inf = Inflater::new(format, limit, dict);
+    inf.whole(data);
+    // Most data compresses 2-4x; start the output there.
+    inf.out.reserve((data.len() * 3).min(limit as usize));
+    let step = try inf.run(usize::MAX);
+    if step != Step::Done {
+        throw CompressError::new(pkg::ErrorKind::Truncated, data.len() as u64, "the input ends before the stream does");
+    }
+    if exact && inf.unused() > 0 {
+        let at = (data.len() - inf.unused()) as u64;
+        throw CompressError::new(pkg::ErrorKind::Trailing, at, f"{inf.unused()} bytes follow the end of the stream");
+    }
+    let out = inf.out;
+    if inf.skip > 0 { _ = out.drain(0..inf.skip); }
+    out
+}
+
+/// Encode all of `data` in one go, after `head`.
+pub(pkg) fn encode_all(format: u8, data: Slice<u8>, level: u32, head: List<u8>, dict: List<u8>) -> List<u8> {
+    let def = Deflater::new(level);
+    if dict.len() > 0 { def.dictionary(dict[0:dict.len()]); }
+    def.bits.out.reserve(data.len() / 2 + 64 + head.len());
+    bytes::append(def.bits.out, head[0:head.len()]);
+    def.push(data);
+    def.process(false, true);
+    let out = def.bits.out;
+    let adler = if format == ZLIB { Adler32::checksum(data) } else { 0u32 };
+    let crc = if format == GZIP { Crc32::checksum(data) } else { 0u32 };
+    trailer(out, format, adler, crc, data.len() as u64);
+    _ = RAW;
+    out
+}

@@ -1,0 +1,91 @@
+//! `CompressError`: what is wrong with a compressed stream and where.
+
+use core::io::{IoError, IoErrorKind};
+
+/// The kind of a `CompressError`.
+///
+/// ```nabi
+/// let kind = try compress::gzip::decode("not gzip".as_bytes()) catch e {
+///     assert(e.kind == compress::ErrorKind::Header);
+///     return;
+/// };
+/// panic(f"decoded {kind:?}");
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorKind {
+    /// A zlib or gzip header is not one: wrong magic bytes, method or
+    /// check bits.
+    Header,
+    /// A block header or a Huffman code in the stream is invalid.
+    Data,
+    /// A back reference points before the start of the output.
+    Distance,
+    /// The stream ends before its last block or its trailer.
+    Truncated,
+    /// The Adler-32, CRC-32 or length in the trailer does not match.
+    Checksum,
+    /// The stream needs a preset dictionary that was not given, or
+    /// another one.
+    Dictionary,
+    /// The output would pass the limit the caller set.
+    Limit,
+    /// Bytes follow the end of the stream.
+    Trailing,
+    /// Reading or writing the underlying stream failed.
+    Io,
+}
+
+/// A decode error: its kind, the byte offset in the compressed input
+/// where it was found, and a message.
+///
+/// ```nabi
+/// let got = try compress::zlib::decode([0x78u8, 0x9c, 0x03]) catch e {
+///     assert(e.kind == compress::ErrorKind::Truncated);
+///     assert(f"{e}".starts_with("byte "));
+///     return;
+/// };
+/// panic(f"decoded {got:?}");
+/// ```
+#[derive(Clone, PartialEq)]
+pub struct CompressError {
+    /// What went wrong.
+    pub kind: ErrorKind;
+    /// Offset in the compressed input, 0-based.
+    pub offset: u64;
+    /// What is wrong, in words.
+    pub msg: str;
+}
+
+impl CompressError {
+    /// An error of `kind` at `offset`.
+    ///
+    /// ```nabi
+    /// let e = compress::CompressError::new(compress::ErrorKind::Limit, 7, "too big");
+    /// assert(f"{e}" == "byte 7: too big");
+    /// ```
+    pub fn new(kind: ErrorKind, offset: u64, msg: str) -> CompressError { CompressError { kind, offset, msg } }
+
+    /// The error as an `IoError` of kind `InvalidData` (`Io`: `Other`),
+    /// for `Read` and `Write` implementations.
+    ///
+    /// ```nabi
+    /// let e = compress::CompressError::new(compress::ErrorKind::Data, 0, "bad");
+    /// assert(e.to_io().kind() == core::io::IoErrorKind::InvalidData);
+    /// ```
+    pub fn to_io(self) -> IoError {
+        let k = if self.kind == ErrorKind::Io { IoErrorKind::Other } else { IoErrorKind::InvalidData };
+        IoError::new(k, f"{self}")
+    }
+
+    pub(pkg) fn io(e: IoError, offset: u64) -> CompressError { CompressError::new(ErrorKind::Io, offset, f"{e}") }
+}
+
+impl Display for CompressError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"byte {self.offset}: {self.msg}") }
+}
+
+impl Debug for CompressError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"CompressError({self.kind:?}, {self})") }
+}
+
+impl Error for CompressError {}

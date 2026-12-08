@@ -1,0 +1,79 @@
+// Random round trips at every level and output size bounds.
+
+use sup::{expect, lcg_bytes, lcg_text};
+use pkg::{Level, deflate, gzip, zlib};
+use std::random;
+use std::random::Rng;
+
+fn sample(ref rng: random::Xoshiro256PlusPlus, n: usize) -> List<u8> {
+    let kind = rng.range(0..4);
+    let seed = rng.range(0u64..1000000u64);
+    match kind {
+        0 => lcg_text(n, seed),
+        1 => lcg_bytes(n, seed),
+        2 => List::from_fn(n, |i| ((i / 7) % 3) as u8),
+        _ => {
+            // Text with random bytes spliced in.
+            let t = lcg_text(n, seed);
+            let r = lcg_bytes(n / 10 + 1, seed + 1);
+            for i in 0..r.len() { t[(i * 10) % t.len().max(1)] = r[i]; }
+            t
+        },
+    }
+}
+
+#[test]
+fn random_round_trips() {
+    let rng = random::Xoshiro256PlusPlus::seed(42u64);
+    for _ in 0..200 {
+        let n = rng.range(0usize..5000usize);
+        let d = sample(ref rng, n);
+        let lv = Level::new(rng.range(0u32..10u32));
+        expect(try! deflate::decode(deflate::encode(d, lv)) == d, f"raw {n} {lv:?}");
+        expect(try! zlib::decode(zlib::encode(d, lv)) == d, f"zlib {n} {lv:?}");
+        expect(try! gzip::decode(gzip::encode(d, lv)) == d, f"gzip {n} {lv:?}");
+    }
+}
+
+#[test]
+fn every_level_on_a_megabyte() {
+    let d = lcg_text(1000000, 77);
+    let sizes: List<usize> = List::new();
+    for lv in 0u32..10 {
+        let z = zlib::encode(d, Level::new(lv));
+        expect(try! zlib::decode(z) == d, f"level {lv}");
+        sizes.push(z.len());
+    }
+    expect(sizes[0] > d.len(), "level 0 stores");
+    expect(sizes[1] < d.len() * 2 / 5, f"level 1 compresses text: {sizes[1]}");
+    expect(sizes[9] <= sizes[1] && sizes[9] <= sizes[6], f"level 9 is smallest: {sizes:?}");
+}
+
+#[test]
+fn incompressible_stays_small() {
+    let d = lcg_bytes(300000, 5);
+    for lv in [1u32, 6, 9] {
+        let z = deflate::encode(d, Level::new(lv));
+        // Stored blocks: 5 bytes per block of 32768 symbols.
+        expect(z.len() <= d.len() + 5 * (d.len() / 32768 + 2), f"level {lv}: {z.len()}");
+        expect(try! deflate::decode(z) == d, f"level {lv}");
+    }
+}
+
+#[test]
+fn runs_shrink() {
+    let z = gzip::encode(List::filled(1048576, 7u8), Level::BEST);
+    expect(z.len() < 2000, f"{z.len()} bytes for a 1 MiB run");
+    let back = try! gzip::decode(z);
+    expect(back.len() == 1048576 && back.iter().all(|b| b == 7u8), "run");
+}
+
+#[test]
+fn dictionary_helps() {
+    let dict = lcg_text(20000, 3);
+    let msg = lcg_text(300, 3);
+    let plain = zlib::encode(msg);
+    let with = zlib::encode_with_dict(msg, dict);
+    expect(with.len() < plain.len() / 3, f"{with.len()} vs {plain.len()}");
+    expect(try! zlib::decode_with_dict(with, dict) == msg, "back");
+}

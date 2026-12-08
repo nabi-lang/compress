@@ -1,0 +1,138 @@
+// CPython's zlib and gzip output (tests/vectors.txt), decoded one-shot
+// and streamed, and re-encoded by this package and decoded back.
+
+use sup::{Trickle, expect, lcg_bytes, lcg_text, unhex};
+use pkg::{deflate, gzip, zlib};
+use std::fs;
+
+const DICT: str = "the quick brown fox jumps over the lazy dog";
+
+fn cases() -> List<(str, str, List<u8>, List<u8>)> {
+    let text = try fs::read_to_str("tests/vectors.txt") catch e { panic(f"{e}"); };
+    let out: List<(str, str, List<u8>, List<u8>)> = List::new();
+    for line in text.lines() {
+        if line.starts_with("#") || line.is_empty() { continue; }
+        let parts = line.split(" ").to_list();
+        out.push((parts[0], parts[1], unhex(parts[2]), unhex(parts[3])));
+    }
+    out
+}
+
+fn dec(fmt: str, z: List<u8>) throws (pkg::CompressError) -> List<u8> {
+    let d = DICT.as_bytes().to_list();
+    match fmt {
+        "raw" => try deflate::decode(z),
+        "zlib" => try zlib::decode(z),
+        "gzip" => try gzip::decode(z),
+        "zlibdict" => try zlib::decode_with_dict(z, d),
+        _ => try deflate::decode_with_dict(z, d),
+    }
+}
+
+fn streamed(fmt: str, z: List<u8>, step: usize) -> List<u8> {
+    let d = DICT.as_bytes().to_list();
+    let r = Trickle::new(z, step);
+    let got = match fmt {
+        "raw" => try deflate::Decoder::new(r).read_to_end(),
+        "zlib" => try zlib::Decoder::new(r).read_to_end(),
+        "gzip" => try gzip::Decoder::new(r).read_to_end(),
+        "zlibdict" => try zlib::Decoder::with_dict(r, d).read_to_end(),
+        _ => try deflate::Decoder::with_dict(r, d).read_to_end(),
+    } catch e { panic(f"{fmt}, step {step}: {e}"); };
+    got
+}
+
+#[test]
+fn cpython_vectors_decode() {
+    let n = 0;
+    for (name, fmt, data, z) in cases() {
+        let got = try dec(fmt, z) catch e { panic(f"{name}: {e}"); };
+        expect(got == data, name);
+        for s in [1usize, 7, 4096] { expect(streamed(fmt, z, s) == data, f"{name} streamed by {s}"); }
+        n += 1;
+    }
+    expect(n > 100, "vectors read");
+}
+
+#[test]
+fn cpython_vectors_reencode() {
+    for (name, fmt, data, _) in cases() {
+        for lv in [0u32, 1, 4, 6, 9] {
+            let l = pkg::Level::new(lv);
+            let d = DICT.as_bytes().to_list();
+            let back = match fmt {
+                "raw" => try! deflate::decode(deflate::encode(data, l)),
+                "zlib" => try! zlib::decode(zlib::encode(data, l)),
+                "gzip" => try! gzip::decode(gzip::encode(data, l)),
+                "zlibdict" => try! zlib::decode_with_dict(zlib::encode_with_dict(data, d, l), d),
+                _ => try! deflate::decode_with_dict(deflate::encode_with_dict(data, d, l), d),
+            };
+            expect(back == data, f"{name} at level {lv}");
+        }
+    }
+}
+
+#[test]
+fn gzip_header_fields() {
+    for (name, _, _, z) in cases() {
+        if name != "gzip-hdr" { continue; }
+        let (h, d) = try! gzip::decode_with_header(z);
+        expect(d == "payload".as_bytes().to_list(), "data");
+        expect((h.name ?? "") == "name.txt", "name");
+        expect((h.comment ?? "") == "a comment \u{e9}", "comment as ISO 8859-1");
+        expect((h.extra ?? List::<u8>::new()) == [65u8, 66, 2, 0, 120, 121], "extra");
+        expect(h.mtime == 1700000000u32 && h.os == gzip::OS_UNIX && h.xfl == 2u8, "mtime, os, xfl");
+        let r = gzip::Decoder::new(Trickle::new(z, 1));
+        _ = try! r.read_to_end();
+        expect(r.header() == h, "streamed header");
+    }
+}
+
+#[test]
+fn large_gzip_file() {
+    let z = try! fs::read("tests/large.gz");
+    let want = lcg_text(262144, 7);
+    for b in lcg_bytes(32768, 8) { want.push(b); }
+    for _ in 0..300000 { want.push(0u8); }
+    let got = try! gzip::decode(z);
+    expect(got.len() == want.len() && got == want, "one-shot");
+    expect(core::hash::Crc32::checksum(got) == 0x6dffe978u32, "crc");
+    let s = try! gzip::Decoder::new(Trickle::new(z, 1000)).read_to_end();
+    expect(s == want, "streamed");
+}
+
+#[test]
+fn hand_made_streams() {
+    // Stored block, then a fixed block, as two blocks of one stream.
+    let z: List<u8> = [0x00u8, 0x03, 0x00, 0xfc, 0xff, 0x61, 0x62, 0x63, 0x4b, 0x04, 0x00];
+    expect(try! deflate::decode(z) == "abca".as_bytes().to_list(), "stored + fixed");
+    // Overlapping match: "a" then length 258, distance 1.
+    let w = deflate::encode(List::filled(259, 97u8));
+    expect(try! deflate::decode(w) == List::filled(259, 97u8), "run of 259");
+    // A match at the farthest distance, 32768.
+    let far = lcg_bytes(32768, 11);
+    for b in far[0:300] { far.push(b); }
+    expect(try! deflate::decode(deflate::encode(far, pkg::Level::BEST)) == far, "far match");
+}
+
+#[test]
+fn farthest_distance() {
+    // 32768 stored bytes, then a fixed block copying 3 bytes from
+    // 32768 back: length code 257, distance code 29 + 8191.
+    let data = lcg_bytes(32768, 5);
+    let w = sup::Bw::new();
+    w.put(0, 3);
+    _ = w.done();
+    for b in [0x00u8, 0x80, 0xff, 0x7f] { w.out.push(b); }
+    for b in data { w.out.push(b); }
+    w.put(1, 1);
+    w.put(1, 2);
+    w.code(1, 7);
+    w.code(29, 5);
+    w.put(8191, 13);
+    w.code(0, 7);
+    let z = w.done();
+    let want = data;
+    for b in data[0:3] { want.push(b); }
+    expect(try! deflate::decode(z) == want, "distance 32768");
+}

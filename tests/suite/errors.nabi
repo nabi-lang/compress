@@ -1,0 +1,198 @@
+// Malformed input: every error has its kind, an offset and a message;
+// no input panics.
+
+use sup::{Bw, Trickle, expect, lcg_text};
+use pkg::{CompressError, ErrorKind, deflate, gzip, zlib};
+
+fn error_of(r: fn() throws (CompressError) -> List<u8>) -> CompressError {
+    _ = try r() catch e { return e; };
+    panic("decoded without an error");
+}
+
+fn kind_of(r: fn() throws (CompressError) -> List<u8>) -> ErrorKind | none {
+    _ = try r() catch e { return e.kind; };
+    none
+}
+
+#[test]
+fn bad_headers() {
+    expect(kind_of(|| try zlib::decode([0x79u8, 0x9c, 0x03, 0x00])) == ErrorKind::Header, "method 9");
+    expect(kind_of(|| try zlib::decode([0x78u8, 0x9d, 0x03, 0x00])) == ErrorKind::Header, "check bits");
+    expect(kind_of(|| try zlib::decode([0x88u8, 0x98, 0x03, 0x00])) == ErrorKind::Header, "window 2^16");
+    expect(kind_of(|| try gzip::decode("plain text here".as_bytes())) == ErrorKind::Header, "gzip magic");
+    let g = gzip::encode("x".as_bytes());
+    let m = g[0:g.len()].to_list();
+    m[2] = 7u8;
+    expect(kind_of(|| try gzip::decode(m)) == ErrorKind::Header, "gzip method");
+    m = g[0:g.len()].to_list();
+    m[3] = 0x80u8;
+    expect(kind_of(|| try gzip::decode(m)) == ErrorKind::Header, "reserved flags");
+    expect(kind_of(|| try gzip::decode("PK\u{3}\u{4}".as_bytes())) == ErrorKind::Header, "zip is not gzip");
+}
+
+#[test]
+fn header_crc() {
+    // FHCRC with a wrong CRC-16.
+    let h: List<u8> = [0x1fu8, 0x8b, 8, 2, 0, 0, 0, 0, 0, 255, 0x12, 0x34];
+    for b in deflate::encode("x".as_bytes()) { h.push(b); }
+    for b in [0x83u8, 0xdc, 0xb7, 0x8c, 1, 0, 0, 0] { h.push(b); }
+    let x = error_of(|| try gzip::decode(h));
+    expect(x.kind == ErrorKind::Checksum && x.offset == 10u64, f"{x}");
+}
+
+#[test]
+fn truncated_everywhere() {
+    let data = lcg_text(5000, 9);
+    for (name, z) in [("raw", deflate::encode(data)), ("zlib", zlib::encode(data)), ("gzip", gzip::encode(data))] {
+        for cut in 0..z.len() {
+            let p = z[0:cut].to_list();
+            let k = match name {
+                "raw" => kind_of(|| try deflate::decode(p)),
+                "zlib" => kind_of(|| try zlib::decode(p)),
+                _ => kind_of(|| try gzip::decode(p)),
+            };
+            expect(k == ErrorKind::Truncated, f"{name} cut at {cut}: {k:?}");
+        }
+    }
+}
+
+#[test]
+fn corrupted_bytes() {
+    let data = lcg_text(2000, 4);
+    let z = zlib::encode(data);
+    let caught = 0;
+    for i in 0..z.len() {
+        for bit in [0u8, 3, 7] {
+            let c = z[0:z.len()].to_list();
+            c[i] = c[i] ^ (1u8 << bit);
+            let got = try zlib::decode(c) catch _ {
+                caught += 1;
+                continue;
+            };
+            // A flip that goes unnoticed must not change the data: a
+            // padding bit, or a distance to an identical copy.
+            expect(got == data, f"byte {i} bit {bit} decoded to other data");
+        }
+    }
+    expect(caught * 100 >= 3 * z.len() * 95, f"{caught} of {3 * z.len()} corruptions caught");
+}
+
+#[test]
+fn checksums() {
+    let z = zlib::encode("checksum".as_bytes());
+    z[z.len() - 1] = z[z.len() - 1] ^ 1u8;
+    let x = error_of(|| try zlib::decode(z));
+    expect(x.kind == ErrorKind::Checksum && x.msg.starts_with("Adler-32 mismatch"), f"{x}");
+    let g = gzip::encode("checksum".as_bytes());
+    g[g.len() - 8] = g[g.len() - 8] ^ 1u8;
+    expect(kind_of(|| try gzip::decode(g)) == ErrorKind::Checksum, "crc");
+    let g2 = gzip::encode("checksum".as_bytes());
+    g2[g2.len() - 4] = 9u8;
+    let x = error_of(|| try gzip::decode(g2));
+    expect(x.kind == ErrorKind::Checksum && x.msg.starts_with("length mismatch"), f"{x}");
+}
+
+#[test]
+fn bad_blocks() {
+    // Block type 3.
+    expect(kind_of(|| try deflate::decode([0x07u8, 0x00])) == ErrorKind::Data, "type 3");
+    // Stored length and complement disagree.
+    expect(kind_of(|| try deflate::decode([0x01u8, 0x01, 0x00, 0x00, 0x00, 0x41])) == ErrorKind::Data, "nlen");
+    // A match before the start of the output: length 3, distance 1.
+    let w = Bw::new();
+    w.put(1, 1);
+    w.put(1, 2);
+    w.code(1, 7);
+    w.code(0, 5);
+    w.code(0, 7);
+    let x = error_of(|| try deflate::decode(w.done()));
+    expect(x.kind == ErrorKind::Distance && x.msg.contains("before the start"), f"{x}");
+    // Dynamic block whose code-length code is over-subscribed: three
+    // codes of length 1.
+    let d = Bw::new();
+    d.put(1, 1);
+    d.put(2, 2);
+    d.put(0, 5);
+    d.put(0, 5);
+    d.put(0, 4);
+    d.put(1, 3);
+    d.put(1, 3);
+    d.put(1, 3);
+    d.put(0, 3);
+    let x = error_of(|| try deflate::decode(d.done()));
+    expect(x.kind == ErrorKind::Data && x.msg.contains("over-subscribed"), f"{x}");
+    // Literal/length symbol 286 in a fixed block (code 11000110).
+    let f = Bw::new();
+    f.put(1, 1);
+    f.put(1, 2);
+    f.code(0xc6, 8);
+    expect(kind_of(|| try deflate::decode(f.done())) == ErrorKind::Data, "symbol 286");
+}
+
+#[test]
+fn limits() {
+    let z = gzip::encode(List::filled(100000, 0u8));
+    expect(z.len() < 200, "zeros shrink");
+    let x = error_of(|| try gzip::decode(z, 99999u64));
+    expect(x.kind == ErrorKind::Limit && x.msg.contains("99999"), f"{x}");
+    expect((try! gzip::decode(z, 100000u64)).len() == 100000, "exactly at the limit");
+    let r = zlib::Decoder::new(Trickle::new(zlib::encode(List::filled(100000, 1u8)), 3)).limit(5000u64);
+    let ok = false;
+    _ = try r.read_to_end() catch io {
+        ok = io.kind() == core::io::IoErrorKind::InvalidData && io.message().contains("limit");
+        List::new()
+    };
+    expect(ok, "stream limit");
+}
+
+#[test]
+fn trailing_bytes() {
+    let z = zlib::encode("x".as_bytes());
+    z.push(0u8);
+    let x = error_of(|| try zlib::decode(z));
+    expect(x.kind == ErrorKind::Trailing && x.offset == (z.len() - 1) as u64, f"{x}");
+    let r = deflate::encode("x".as_bytes());
+    for b in [1u8, 2, 3] { r.push(b); }
+    expect(kind_of(|| try deflate::decode(r)) == ErrorKind::Trailing, "raw");
+    let g = gzip::encode("x".as_bytes());
+    for b in "junk".as_bytes() { g.push(b); }
+    expect(kind_of(|| try gzip::decode(g)) == ErrorKind::Header, "gzip junk member");
+}
+
+#[test]
+fn dictionaries() {
+    let dict = "a shared dictionary".as_bytes().to_list();
+    let z = zlib::encode_with_dict("dictionary".as_bytes(), dict);
+    let x = error_of(|| try zlib::decode(z));
+    expect(x.kind == ErrorKind::Dictionary && x.msg.contains("decode_with_dict"), f"{x}");
+    expect(kind_of(|| try zlib::decode_with_dict(z, "other".as_bytes().to_list())) == ErrorKind::Dictionary, "wrong dict");
+    expect(kind_of(|| try zlib::decode_with_dict(zlib::encode("x".as_bytes()), dict)) == ErrorKind::Dictionary, "dict not used");
+    expect(try! zlib::decode_with_dict(z, dict) == "dictionary".as_bytes().to_list(), "right dict");
+}
+
+#[test]
+fn stream_errors_repeat() {
+    let z = zlib::encode("abc".as_bytes());
+    z[z.len() - 1] = z[z.len() - 1] ^ 1u8;
+    let r = zlib::Decoder::new(Trickle::new(z, 2));
+    let first = "";
+    let second = "";
+    _ = try r.read_to_end() catch e {
+        first = e.message();
+        List::new()
+    };
+    _ = try r.read_to_end() catch e {
+        second = e.message();
+        List::new()
+    };
+    expect(first.contains("Adler-32") && first == second, "the same error again");
+    let t = zlib::encode(lcg_text(1000, 1));
+    let cut = t[0:t.len() / 2].to_list();
+    let r2 = zlib::Decoder::new(Trickle::new(cut, 5));
+    let msg = "";
+    _ = try r2.read_to_end() catch e {
+        msg = e.message();
+        List::new()
+    };
+    expect(msg.contains("ends"), f"truncated stream fails: {msg}");
+}

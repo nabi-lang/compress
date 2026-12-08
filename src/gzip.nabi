@@ -1,0 +1,432 @@
+//! gzip (RFC 1952): a DEFLATE stream with a header (name, comment,
+//! time, OS) and a CRC-32 and length trailer. Decoding reads every
+//! member of a multi-member file, as `gzip -d` does.
+
+use pkg::Level;
+use pkg::bytes;
+use pkg::error::{CompressError, ErrorKind};
+use pkg::inflate::GZIP;
+use pkg::stream;
+use pkg::stream::{Pull, Push};
+use core::convert::AsBytes;
+use core::hash::Crc32;
+use core::io::{Close, IoError};
+
+const FTEXT: u8 = 1;
+const FHCRC: u8 = 2;
+const FEXTRA: u8 = 4;
+const FNAME: u8 = 8;
+const FCOMMENT: u8 = 16;
+
+/// The OS byte of an unknown system.
+pub const OS_UNKNOWN: u8 = 255;
+/// The OS byte of Unix.
+pub const OS_UNIX: u8 = 3;
+
+/// A gzip member header. Text fields are ISO 8859-1 in the file; they
+/// are read and written as such (a byte is a code point below 256).
+///
+/// ```nabi
+/// let h = compress::gzip::Header::new().with_name("notes.txt").with_mtime(1700000000u32);
+/// let z = compress::gzip::encode_with("hi".as_bytes(), h);
+/// let (got, data) = try! compress::gzip::decode_with_header(z);
+/// assert((got.name ?? "") == "notes.txt" && got.mtime == 1700000000u32 && data == "hi".as_bytes().to_list());
+/// ```
+#[derive(Clone, PartialEq, Debug)]
+pub struct Header {
+    /// The original file name (`FNAME`), if any.
+    pub name: str | none;
+    /// A comment (`FCOMMENT`), if any.
+    pub comment: str | none;
+    /// Modification time, Unix seconds; 0 when unknown.
+    pub mtime: u32;
+    /// The OS that wrote the file (`OS_UNIX`, `OS_UNKNOWN`, ...).
+    pub os: u8;
+    /// The `FEXTRA` field's bytes, if any.
+    pub extra: List<u8> | none;
+    /// The `FTEXT` hint: the data is probably text.
+    pub text: bool;
+    /// The `XFL` byte: 2 for the best compression, 4 for the fastest.
+    pub xfl: u8;
+}
+
+impl Header {
+    /// A header with no name or comment, time 0 and OS unknown, as
+    /// `gzip -n` writes.
+    ///
+    /// ```nabi
+    /// let h = compress::gzip::Header::new();
+    /// assert(h.mtime == 0u32 && h.os == compress::gzip::OS_UNKNOWN && h.name is none);
+    /// ```
+    pub fn new() -> Header {
+        Header { name: none, comment: none, mtime: 0, os: OS_UNKNOWN, extra: none, text: false, xfl: 0 }
+    }
+
+    /// The header with file name `name`.
+    ///
+    /// ```nabi
+    /// assert((compress::gzip::Header::new().with_name("a").name ?? "x") == "a");
+    /// ```
+    pub fn with_name(self, name: str) -> Header {
+        let h = self;
+        h.name = name;
+        h
+    }
+
+    /// The header with comment `comment`.
+    ///
+    /// ```nabi
+    /// assert((compress::gzip::Header::new().with_comment("c").comment ?? "x") == "c");
+    /// ```
+    pub fn with_comment(self, comment: str) -> Header {
+        let h = self;
+        h.comment = comment;
+        h
+    }
+
+    /// The header with modification time `t` (Unix seconds).
+    ///
+    /// ```nabi
+    /// assert(compress::gzip::Header::new().with_mtime(5u32).mtime == 5u32);
+    /// ```
+    pub fn with_mtime(self, t: u32) -> Header {
+        let h = self;
+        h.mtime = t;
+        h
+    }
+
+    /// The header with OS byte `os`.
+    ///
+    /// ```nabi
+    /// assert(compress::gzip::Header::new().with_os(compress::gzip::OS_UNIX).os == 3u8);
+    /// ```
+    pub fn with_os(self, os: u8) -> Header {
+        let h = self;
+        h.os = os;
+        h
+    }
+
+    /// The header with `FEXTRA` bytes `extra` (at most 65535).
+    ///
+    /// ```nabi
+    /// let h = compress::gzip::Header::new().with_extra([65u8, 66, 2, 0, 1, 2]);
+    /// assert((h.extra ?? List::<u8>::new()).len() == 6);
+    /// ```
+    pub fn with_extra(self, extra: List<u8>) -> Header {
+        let h = self;
+        h.extra = extra;
+        h
+    }
+
+    /// The header's bytes, for compression level `level`.
+    fn bytes(self, level: u32) -> List<u8> {
+        let flg = 0u8;
+        if self.text { flg = flg | FTEXT; }
+        if self.extra is List<u8> { flg = flg | FEXTRA; }
+        if self.name is str { flg = flg | FNAME; }
+        if self.comment is str { flg = flg | FCOMMENT; }
+        let out: List<u8> = [0x1fu8, 0x8b, 8, flg];
+        bytes::put_le32(out, self.mtime);
+        let xfl = if self.xfl != 0 { self.xfl } else if level >= 9 { 2u8 } else if level == 1 { 4u8 } else { 0u8 };
+        out.push(xfl);
+        out.push(self.os);
+        if let x = self.extra {
+            if x.len() > 65535 { panic(f"gzip: the extra field is {x.len()} bytes; at most 65535 fit"); }
+            out.push((x.len() & 0xff) as u8);
+            out.push((x.len() >> 8) as u8);
+            bytes::append(out, x[0:x.len()]);
+        }
+        if let s = self.name { latin1(out, s, "name"); }
+        if let s = self.comment { latin1(out, s, "comment"); }
+        out
+    }
+}
+
+/// `s` as ISO 8859-1 and a NUL onto `out`; panics on a character it
+/// cannot hold.
+fn latin1(out: List<u8>, s: str, what: str) {
+    for c in s.chars() {
+        let n = c as u32;
+        if n == 0 || n > 255 {
+            panic(f"gzip: the {what} holds {c:?}, which ISO 8859-1 has no byte for (or NUL)");
+        }
+        out.push(n as u8);
+    }
+    out.push(0);
+}
+
+fn text(b: Slice<u8>) -> str {
+    let s = StrBuf::new();
+    for x in b { s.push(char::from_u32(x as u32) ?? '?'); }
+    s.to_str()
+}
+
+/// Read a member header from `h` (found at stream offset `at`): it and
+/// its length, or `none` when `h` ends inside it and more may come.
+pub(pkg) fn parse_header(h: List<u8>, at: u64, eof: bool) throws (CompressError) -> (Header, usize) | none {
+    let n = h.len();
+    let short = || -> bool { !eof };
+    if n < 10 {
+        if short() { return none; }
+        if n >= 2 && (h[0] != 0x1fu8 || h[1] != 0x8bu8) { throw magic(at); }
+        throw CompressError::new(ErrorKind::Truncated, at, "the gzip header is cut short");
+    }
+    if h[0] != 0x1fu8 || h[1] != 0x8bu8 { throw magic(at); }
+    if h[2] != 8u8 { throw CompressError::new(ErrorKind::Header, at + 2, f"compression method {h[2]}, not 8 (deflate)"); }
+    let flg = h[3];
+    if flg & 0xe0u8 != 0u8 { throw CompressError::new(ErrorKind::Header, at + 3, f"reserved header flags are set ({flg:#04x})"); }
+    let hd = Header::new();
+    hd.text = flg & FTEXT != 0u8;
+    hd.mtime = (h[4] as u32) | ((h[5] as u32) << 8) | ((h[6] as u32) << 16) | ((h[7] as u32) << 24);
+    hd.xfl = h[8];
+    hd.os = h[9];
+    let p = 10usize;
+    if flg & FEXTRA != 0u8 {
+        if p + 2 > n {
+            if short() { return none; }
+            throw CompressError::new(ErrorKind::Truncated, at + p as u64, "the gzip header is cut short in its extra field");
+        }
+        let xl = (h[p] as usize) | ((h[p + 1] as usize) << 8);
+        p += 2;
+        if p + xl > n {
+            if short() { return none; }
+            throw CompressError::new(ErrorKind::Truncated, at + p as u64, "the gzip header is cut short in its extra field");
+        }
+        hd.extra = h[p:p + xl].to_list();
+        p += xl;
+    }
+    for f in [FNAME, FCOMMENT] {
+        if flg & f == 0u8 { continue; }
+        let z = p;
+        while z < n && h[z] != 0u8 { z += 1; }
+        if z >= n {
+            if short() { return none; }
+            throw CompressError::new(ErrorKind::Truncated, at + p as u64, "the gzip header is cut short in its name or comment");
+        }
+        let s = text(h[p:z]);
+        if f == FNAME { hd.name = s; } else { hd.comment = s; }
+        p = z + 1;
+    }
+    if flg & FHCRC != 0u8 {
+        if p + 2 > n {
+            if short() { return none; }
+            throw CompressError::new(ErrorKind::Truncated, at + p as u64, "the gzip header is cut short in its CRC");
+        }
+        let want = (h[p] as u32) | ((h[p + 1] as u32) << 8);
+        let got = Crc32::checksum(h[0:p]) & 0xffffu32;
+        if want != got {
+            throw CompressError::new(ErrorKind::Checksum, at + p as u64, f"header CRC-16 mismatch: the header says {want:04x}, its bytes have {got:04x}");
+        }
+        p += 2;
+    }
+    (hd, p)
+}
+
+fn magic(at: u64) -> CompressError {
+    CompressError::new(ErrorKind::Header, at, "not a gzip stream: it does not start with the magic bytes 1f 8b")
+}
+
+/// `data` as a gzip file with a default header (`Header::new()`).
+///
+/// ```nabi
+/// let z = compress::gzip::encode("hello, hello, hello".as_bytes());
+/// assert(z[0] == 0x1fu8 && z[1] == 0x8bu8);
+/// assert(try! compress::gzip::decode(z) == "hello, hello, hello".as_bytes().to_list());
+/// ```
+pub fn encode<B: AsBytes>(data: B, level: Level = Level::DEFAULT) -> List<u8> {
+    encode_with(data, Header::new(), level)
+}
+
+/// `data` as a gzip file with header `h`.
+///
+/// ```nabi
+/// let z = compress::gzip::encode_with("x".as_bytes(), compress::gzip::Header::new().with_name("x.txt"));
+/// assert(z[3] == 8u8);
+/// ```
+pub fn encode_with<B: AsBytes>(data: B, h: Header, level: Level = Level::DEFAULT) -> List<u8> {
+    stream::encode_all(GZIP, data.byte_slice(), level.get(), h.bytes(level.get()), List::new())
+}
+
+/// The data of every member of gzip file `data`, joined. Stops with
+/// `ErrorKind::Limit` once the output would pass `limit` bytes.
+///
+/// ```nabi
+/// let two = compress::gzip::encode("ab".as_bytes());
+/// for b in compress::gzip::encode("cd".as_bytes()) { two.push(b); }
+/// assert(try! compress::gzip::decode(two) == "abcd".as_bytes().to_list());
+/// ```
+pub fn decode<B: AsBytes>(data: B, limit: u64 = u64::MAX) throws (CompressError) -> List<u8> {
+    try stream::decode_all(GZIP, data.byte_slice().to_list(), limit, List::new(), true)
+}
+
+/// The first member's header and the data of every member.
+///
+/// ```nabi
+/// let z = compress::gzip::encode_with("x".as_bytes(), compress::gzip::Header::new().with_comment("hi"));
+/// let (h, d) = try! compress::gzip::decode_with_header(z);
+/// assert((h.comment ?? "") == "hi" && d.len() == 1);
+/// ```
+pub fn decode_with_header<B: AsBytes>(data: B, limit: u64 = u64::MAX) throws (CompressError) -> (Header, List<u8>) {
+    let d = data.byte_slice().to_list();
+    let out = try stream::decode_all(GZIP, d, limit, List::new(), true);
+    let got = try parse_header(d, 0, true);
+    let (h, _) = got ?? (Header::new(), 0usize);
+    (h, out)
+}
+
+/// A streaming gzip decoder: reads a gzip file from `R` and yields
+/// its data, every member in turn. It may read past the end of the
+/// file in `R`.
+///
+/// ```nabi
+/// let z = compress::gzip::encode("streamed".as_bytes());
+/// let d = compress::gzip::Decoder::new(core::io::Cursor::new(z));
+/// assert(try! d.read_to_str() == "streamed");
+/// assert(d.header()?.os == compress::gzip::OS_UNKNOWN);
+/// ```
+pub struct Decoder<R> {
+    r: R;
+    p: Pull;
+}
+
+impl<R: Read> Decoder<R> {
+    /// A decoder of the gzip file in `r`.
+    ///
+    /// ```nabi
+    /// let d = compress::gzip::Decoder::new(core::io::Cursor::new(compress::gzip::encode([1u8])));
+    /// assert(try! d.read_to_end() == [1u8]);
+    /// ```
+    pub fn new(r: R) -> Decoder<R> { Decoder { r, p: Pull::new(GZIP, u64::MAX, List::new()) } }
+
+    /// The decoder with an output limit: a read that would pass `limit`
+    /// bytes in all fails with `ErrorKind::Limit` (as `InvalidData`).
+    ///
+    /// ```nabi
+    /// let z = compress::gzip::encode(List::filled(1000, 0u8));
+    /// let d = compress::gzip::Decoder::new(core::io::Cursor::new(z)).limit(100u64);
+    /// assert((try? d.read_to_end()) is none);
+    /// ```
+    pub fn limit(self, limit: u64) -> Decoder<R> {
+        let d = self;
+        d.p.inf.limit = limit;
+        d
+    }
+
+    /// Stop after the first member instead of reading on.
+    ///
+    /// ```nabi
+    /// let two = compress::gzip::encode("ab".as_bytes());
+    /// for b in compress::gzip::encode("cd".as_bytes()) { two.push(b); }
+    /// let d = compress::gzip::Decoder::new(core::io::Cursor::new(two)).single_member();
+    /// assert(try! d.read_to_str() == "ab");
+    /// ```
+    pub fn single_member(self) -> Decoder<R> {
+        let d = self;
+        d.p.inf.single_member();
+        d
+    }
+
+    /// The first member's header, once it has been read.
+    ///
+    /// ```nabi
+    /// let d = compress::gzip::Decoder::new(core::io::Cursor::new(compress::gzip::encode([1u8])));
+    /// assert(d.header() is none);
+    /// _ = try! d.read_to_end();
+    /// assert(d.header() is compress::gzip::Header);
+    /// ```
+    pub fn header(self) -> Header | none { self.p.inf.header }
+
+    /// The underlying stream.
+    ///
+    /// ```nabi
+    /// let d = compress::gzip::Decoder::new(core::io::Cursor::new(compress::gzip::encode([1u8])));
+    /// assert(d.into_inner().position() == 0u64);
+    /// ```
+    pub fn into_inner(self) -> R { self.r }
+}
+
+impl<R: Read> Read for Decoder<R> {
+    fn read(ref self, buf: SliceMut<u8>) throws (IoError) -> usize { try self.p.read(ref self.r, buf) }
+}
+
+/// A streaming gzip encoder: compresses what is written to it into
+/// `W`. `finish` writes the trailer; without it the file is cut short.
+///
+/// ```nabi
+/// let out: List<u8> = List::new();
+/// let e = compress::gzip::Encoder::new(core::io::Cursor::new(out));
+/// try! e.write_all("one, ");
+/// try! e.write_all("two");
+/// try! e.finish();
+/// assert(try! compress::gzip::decode(out) == "one, two".as_bytes().to_list());
+/// ```
+pub struct Encoder<W> {
+    w: W;
+    p: Push;
+}
+
+impl<W: Write> Encoder<W> {
+    /// An encoder into `w` with a default header.
+    ///
+    /// ```nabi
+    /// let out: List<u8> = List::new();
+    /// let e = compress::gzip::Encoder::new(core::io::Cursor::new(out), compress::Level::BEST);
+    /// try! e.finish();
+    /// assert(out.len() == 20);
+    /// ```
+    pub fn new(w: W, level: Level = Level::DEFAULT) -> Encoder<W> { Encoder::with_header(w, Header::new(), level) }
+
+    /// An encoder into `w` with header `h`.
+    ///
+    /// ```nabi
+    /// let out: List<u8> = List::new();
+    /// let e = compress::gzip::Encoder::with_header(core::io::Cursor::new(out), compress::gzip::Header::new().with_name("n"));
+    /// try! e.finish();
+    /// assert(((try! compress::gzip::decode_with_header(out)).0.name ?? "") == "n");
+    /// ```
+    pub fn with_header(w: W, h: Header, level: Level = Level::DEFAULT) -> Encoder<W> {
+        Encoder { w, p: Push::new(GZIP, level.get(), h.bytes(level.get()), List::new()) }
+    }
+
+    /// Write the last block and the trailer, and flush `W`. Writes after
+    /// it fail.
+    ///
+    /// ```nabi
+    /// let out: List<u8> = List::new();
+    /// let e = compress::gzip::Encoder::new(core::io::Cursor::new(out));
+    /// try! e.finish();
+    /// assert((try! compress::gzip::decode(out)).is_empty());
+    /// ```
+    pub fn finish(ref self) throws (IoError) { try self.p.finish(ref self.w); }
+
+    /// The underlying stream.
+    ///
+    /// ```nabi
+    /// let e = compress::gzip::Encoder::new(core::io::Cursor::new(List::<u8>::new()));
+    /// try! e.finish();
+    /// assert(e.into_inner().inner().len() == 20);
+    /// ```
+    pub fn into_inner(self) -> W { self.w }
+}
+
+impl<W: Write> Write for Encoder<W> {
+    fn write<B: AsBytes>(ref self, buf: B) throws (IoError) -> usize { try self.p.write(ref self.w, buf) }
+
+    /// Code what was written so far, align to a byte boundary and flush
+    /// `W`: a reader of what `W` holds can decode all of it.
+    fn flush(ref self) throws (IoError) { try self.p.flush(ref self.w); }
+}
+
+/// Closing the decoder closes the stream under it.
+impl<R: Read + Close> Close for Decoder<R> {
+    fn close(self) throws (IoError) { try self.r.close(); }
+}
+
+/// Closing the encoder finishes the stream, then closes the one under it.
+impl<W: Write + Close> Close for Encoder<W> {
+    fn close(self) throws (IoError) {
+        let e = self;
+        try e.finish();
+        try e.w.close();
+    }
+}

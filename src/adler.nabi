@@ -1,0 +1,86 @@
+//! Adler-32 (RFC 1950 8.2), the checksum of zlib streams.
+
+use core::convert::AsBytes;
+
+const MOD: u32 = 65521;
+/// Bytes that can be summed before `b` may pass 2^32.
+const NMAX: usize = 5552;
+
+/// A running Adler-32. A value: copying it forks the running checksum.
+///
+/// ```nabi
+/// let a = compress::Adler32::new();
+/// a.update("Wiki".as_bytes());
+/// a.update("pedia".as_bytes());
+/// assert(a.finish() == 0x11e60398u32);
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Adler32 {
+    a: u32;
+    b: u32;
+}
+
+impl Adler32 {
+    /// An empty running checksum (value 1).
+    ///
+    /// ```nabi
+    /// assert(compress::Adler32::new().finish() == 1u32);
+    /// ```
+    pub fn new() -> Adler32 { Adler32 { a: 1, b: 0 } }
+
+    /// The Adler-32 of `data`, in one call.
+    ///
+    /// ```nabi
+    /// assert(compress::Adler32::checksum("Wikipedia") == 0x11e60398u32);
+    /// ```
+    pub fn checksum<B: AsBytes>(data: B) -> u32 {
+        let s = Adler32::new();
+        s.update(data);
+        s.finish()
+    }
+
+    /// Feed `data` in.
+    ///
+    /// ```nabi
+    /// let a = compress::Adler32::new();
+    /// a.update([1u8, 2, 3]);
+    /// assert(a.finish() == compress::Adler32::checksum([1u8, 2, 3]));
+    /// ```
+    pub fn update<B: AsBytes>(ref self, data: B) {
+        let d = data.byte_slice();
+        let a = self.a;
+        let b = self.b;
+        let i = 0usize;
+        let n = d.len();
+        while i < n {
+            let end = (i + NMAX).min(n);
+            while i + 4 <= end {
+                a += d[i] as u32;
+                b += a;
+                a += d[i + 1] as u32;
+                b += a;
+                a += d[i + 2] as u32;
+                b += a;
+                a += d[i + 3] as u32;
+                b += a;
+                i += 4;
+            }
+            while i < end {
+                a += d[i] as u32;
+                b += a;
+                i += 1;
+            }
+            a %= MOD;
+            b %= MOD;
+        }
+        self.a = a;
+        self.b = b;
+    }
+
+    /// The checksum of everything fed so far; the state is not reset.
+    ///
+    /// ```nabi
+    /// assert(compress::Adler32::new().finish() == 1u32);
+    /// ```
+    pub fn finish(self) -> u32 { (self.b << 16) | self.a }
+}

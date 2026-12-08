@@ -1,0 +1,72 @@
+//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) in pure
+//! Nabi: one-shot `encode` / `decode` and streaming `Encoder` /
+//! `Decoder` over any `Write` / `Read`, compression levels 0-9, preset
+//! dictionaries, and an output limit against decompression bombs.
+//!
+//! The decoder reads Huffman codes through two-level lookup tables, a
+//! few input bits at a time per table, and checks every checksum and
+//! length. The encoder follows zlib's level table: greedy matching for
+//! the fast levels, lazy matching with longer hash chains for the rest,
+//! and each block written stored, with the fixed code or with its own,
+//! whichever is shortest.
+//!
+//! `zstd` decodes Zstandard (RFC 8878) frames; it has no encoder yet.
+
+pub mod deflate;
+pub mod gzip;
+pub mod zlib;
+pub mod zstd;
+
+mod adler;
+mod bytes;
+mod error;
+mod huffman;
+mod inflate;
+mod lz;
+mod stream;
+mod xxhash;
+
+pub use adler::Adler32;
+pub use error::{CompressError, ErrorKind};
+
+/// A compression level, 0 (stored, no compression) to 9 (smallest
+/// output, slowest).
+///
+/// ```nabi
+/// let data = "abc".repeat(1000).as_bytes().to_list();
+/// let fast = compress::gzip::encode(data, compress::Level::FAST);
+/// let best = compress::gzip::encode(data, compress::Level::BEST);
+/// assert(best.len() <= fast.len());
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Level {
+    n: u32;
+}
+
+impl Level {
+    /// Level 0: stored blocks, no compression.
+    pub const NONE: Level = Level { n: 0 };
+    /// Level 1: the fastest.
+    pub const FAST: Level = Level { n: 1 };
+    /// Level 6: zlib's default balance of speed and size.
+    pub const DEFAULT: Level = Level { n: 6 };
+    /// Level 9: the smallest output.
+    pub const BEST: Level = Level { n: 9 };
+
+    /// Level `n`; panics above 9.
+    ///
+    /// ```nabi
+    /// assert(compress::Level::new(6u32) == compress::Level::DEFAULT);
+    /// ```
+    pub fn new(n: u32) -> Level {
+        if n > 9 { panic(f"compression level {n} is out of range; write 0 (none) to 9 (best)"); }
+        Level { n }
+    }
+
+    /// The level's number.
+    ///
+    /// ```nabi
+    /// assert(compress::Level::BEST.get() == 9u32);
+    /// ```
+    pub fn get(self) -> u32 { self.n }
+}

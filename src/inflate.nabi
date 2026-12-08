@@ -1,0 +1,654 @@
+// The decoder: DEFLATE blocks (RFC 1951) inside a raw, zlib (RFC 1950)
+// or gzip (RFC 1952) frame, as a state machine fed input in pieces.
+//
+// `run` decodes until enough output is made, the stream ends, or the
+// input runs dry. It only starts a unit (a frame header, a block
+// header, one symbol with its match) once every byte the unit can take
+// is there, so nothing is undone when it asks for more. One symbol is at
+// most 48 bits; a block header at most 600 bytes.
+
+use pkg::adler::Adler32;
+use pkg::error::{CompressError, ErrorKind};
+use pkg::gzip::Header;
+use pkg::huffman;
+use pkg::huffman::Bad;
+use core::hash::Crc32;
+
+pub(pkg) const RAW: u8 = 0;
+pub(pkg) const ZLIB: u8 = 1;
+pub(pkg) const GZIP: u8 = 2;
+
+const LIT_BITS: u32 = 10;
+const DIST_BITS: u32 = 8;
+
+// States.
+const FRAME: u8 = 0;
+const BLOCK: u8 = 1;
+const STORED: u8 = 2;
+const HUFF: u8 = 3;
+const TRAILER: u8 = 4;
+const NEXT: u8 = 5;
+const DONE: u8 = 6;
+
+/// Bytes a block header can take.
+const HEADER_MAX: usize = 600;
+
+const LBASE: [u32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LEXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DBASE: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const DEXTRA: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// What `run` stopped for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(pkg) enum Step {
+    /// `want` bytes of output were made.
+    Output,
+    /// The input ran out; feed more, or mark the end.
+    Input,
+    /// The stream (every gzip member) is complete.
+    Done,
+}
+
+pub(pkg) struct Inflater {
+    format: u8;
+    /// Input not yet consumed from `pos` on; `base` is the stream
+    /// offset of `inp[0]`.
+    inp: List<u8>;
+    pos: usize;
+    base: u64;
+    /// No input comes after `inp`.
+    eof: bool;
+    bitbuf: u64;
+    nbits: u32;
+    /// Output, after the history a back reference may reach.
+    pub(pkg) out: List<u8>;
+    /// Output before `ck` is in the checksum.
+    ck: usize;
+    /// Output bytes made in this member and in all, and the limit.
+    member_len: u64;
+    pub(pkg) total: u64;
+    pub(pkg) limit: u64;
+    state: u8;
+    last: bool;
+    stored: usize;
+    lit: List<u32>;
+    dist: List<u32>;
+    fixed_lit: List<u32>;
+    fixed_dist: List<u32>;
+    adler: Adler32;
+    crc: Crc32;
+    /// The preset dictionary offered.
+    dict: List<u8>;
+    /// Bytes of `out` that are dictionary, not output.
+    pub(pkg) skip: usize;
+    /// gzip: the first member's header, once read.
+    pub(pkg) header: Header | none;
+    /// gzip: only one member.
+    single: bool;
+}
+
+impl Inflater {
+    pub(pkg) fn new(format: u8, limit: u64, dict: List<u8>) -> Inflater {
+        let s = Inflater {
+            format,
+            inp: List::new(),
+            pos: 0,
+            base: 0,
+            eof: false,
+            bitbuf: 0,
+            nbits: 0,
+            out: List::new(),
+            ck: 0,
+            member_len: 0,
+            total: 0,
+            limit,
+            state: FRAME,
+            last: false,
+            stored: 0,
+            lit: List::new(),
+            dist: List::new(),
+            fixed_lit: List::new(),
+            fixed_dist: List::new(),
+            adler: Adler32::new(),
+            crc: Crc32::new(),
+            dict,
+            skip: 0,
+            header: none,
+            single: false,
+        };
+        if format == RAW { s.state = BLOCK; }
+        if format == RAW && dict.len() > 0 { s.prime(); }
+        s
+    }
+
+    /// Stop after the first gzip member.
+    pub(pkg) fn single_member(ref self) { self.single = true; }
+
+    /// Put the dictionary in the history, out of the output.
+    fn prime(ref self) {
+        let d = self.dict;
+        let from = if d.len() > 32768 { d.len() - 32768 } else { 0 };
+        for i in from..d.len() { self.out.push(d[i]); }
+        self.ck = self.out.len();
+        self.skip = self.out.len();
+    }
+
+    /// Hand over the next piece of input; `end`: none comes after it.
+    pub(pkg) fn feed(ref self, data: Slice<u8>, end: bool) {
+        if self.pos > 0 && self.pos == self.inp.len() {
+            self.base += self.pos as u64;
+            self.inp.clear();
+            self.pos = 0;
+        } else if self.pos >= 65536 {
+            self.base += self.pos as u64;
+            _ = self.inp.drain(0..self.pos);
+            self.pos = 0;
+        }
+        pkg::bytes::append(self.inp, data);
+        if end { self.eof = true; }
+    }
+
+    /// Take `data` as the whole input, without a copy.
+    pub(pkg) fn whole(ref self, data: List<u8>) {
+        self.inp = data;
+        self.pos = 0;
+        self.eof = true;
+    }
+
+    /// Whether `run` has reached the end of the stream.
+    pub(pkg) fn done(self) -> bool { self.state == DONE }
+
+    /// Input bytes taken in but not used: those after the stream once it
+    /// is done.
+    pub(pkg) fn unused(self) -> usize { self.inp.len() - self.pos + (self.nbits / 8) as usize }
+
+    /// The input after the stream, once it is done.
+    pub(pkg) fn rest(self) -> List<u8> {
+        let r: List<u8> = List::new();
+        let b = self.bitbuf;
+        for _ in 0..self.nbits / 8 {
+            r.push((b & 0xffu64) as u8);
+            b = b >> 8;
+        }
+        pkg::bytes::append(r, self.inp[self.pos:self.inp.len()]);
+        r
+    }
+
+    /// Drop handed-out output, keeping the 32 KiB a back reference can
+    /// reach; `start` is the first byte not handed out. The new `start`.
+    pub(pkg) fn compact(ref self, start: usize) -> usize {
+        if start < 131072 { return start; }
+        let cut = start - 32768;
+        self.update_check();
+        _ = self.out.drain(0..cut);
+        self.ck -= cut;
+        self.skip = 0;
+        start - cut
+    }
+
+    /// The stream offset of the next unread byte.
+    fn offset(self) -> u64 { self.base + self.pos as u64 - (self.nbits / 8) as u64 }
+
+    fn err(self, kind: ErrorKind, msg: str) -> CompressError { CompressError::new(kind, self.offset(), msg) }
+
+    /// Whole bytes buffered, in the bit buffer and after it.
+    fn avail(self) -> usize { (self.nbits / 8) as usize + self.inp.len() - self.pos }
+
+    fn refill(ref self) {
+        let n = self.inp.len();
+        while self.nbits <= 56 && self.pos < n {
+            self.bitbuf = self.bitbuf | ((self.inp[self.pos] as u64) << (self.nbits as u64));
+            self.pos += 1;
+            self.nbits += 8;
+        }
+    }
+
+    /// `k` bits (at most 32); a truncation error past the end.
+    fn bits(ref self, k: u32) throws (CompressError) -> u32 {
+        if self.nbits < k {
+            self.refill();
+            if self.nbits < k { throw self.err(ErrorKind::Truncated, "the stream ends inside a block"); }
+        }
+        let v = (self.bitbuf & ((1u64 << (k as u64)) - 1)) as u32;
+        self.bitbuf = self.bitbuf >> (k as u64);
+        self.nbits -= k;
+        v
+    }
+
+    /// Drop the bits up to the next byte boundary.
+    fn align(ref self) {
+        let k = self.nbits % 8;
+        self.bitbuf = self.bitbuf >> (k as u64);
+        self.nbits -= k;
+    }
+
+    /// The next byte, after `align`.
+    fn byte(ref self) throws (CompressError) -> u8 { (try self.bits(8)) as u8 }
+
+    /// Decode with table `t` (primary level `pb` bits).
+    fn sym(ref self, t: List<u32>, pb: u32) throws (CompressError) -> u32 {
+        let e = t[(self.bitbuf & ((1u64 << (pb as u64)) - 1)) as usize];
+        let l = 0u32;
+        if e >= huffman::LINK {
+            let sb = (e >> 16) & 0xffu32;
+            let off = (e & 0xffffu32) as usize;
+            e = t[off + ((self.bitbuf >> (pb as u64)) & ((1u64 << (sb as u64)) - 1)) as usize];
+            l = pb + (e >> 16);
+            if e == 0u32 { l = 0; }
+        } else {
+            l = e >> 16;
+        }
+        if l == 0 { throw self.err(ErrorKind::Data, "invalid Huffman code"); }
+        if l > self.nbits { throw self.err(ErrorKind::Truncated, "the stream ends inside a block"); }
+        self.bitbuf = self.bitbuf >> (l as u64);
+        self.nbits -= l;
+        e & 0xffffu32
+    }
+
+    fn update_check(ref self) {
+        let n = self.out.len();
+        if self.ck >= n { return; }
+        let s = self.out[self.ck:n];
+        if self.format == ZLIB {
+            self.adler.update(s);
+        } else if self.format == GZIP {
+            self.crc.update(s);
+        }
+        self.ck = n;
+    }
+
+    fn produced(ref self, k: usize) throws (CompressError) {
+        self.total += k as u64;
+        self.member_len += k as u64;
+        if self.total > self.limit {
+            throw self.err(ErrorKind::Limit, f"the output passes the limit of {self.limit} bytes");
+        }
+    }
+
+    /// Decode until `want` more bytes of output are made (or a little
+    /// more: a match is never split), the input runs dry or the stream
+    /// ends.
+    pub(pkg) fn run(ref self, want: usize) throws (CompressError) -> Step {
+        let goal = if want > usize::MAX - self.out.len() { usize::MAX } else { self.out.len() + want };
+        loop {
+            if self.out.len() >= goal { return Step::Output; }
+            if self.state == FRAME {
+                if !(try self.frame()) { return Step::Input; }
+            } else if self.state == BLOCK {
+                if self.last {
+                    self.state = TRAILER;
+                    continue;
+                }
+                if !self.eof && self.avail() < HEADER_MAX { return Step::Input; }
+                try self.block();
+            } else if self.state == STORED {
+                if self.stored == 0 {
+                    self.state = BLOCK;
+                    continue;
+                }
+                let k = self.stored.min(goal - self.out.len());
+                // Bytes left in the bit buffer come first.
+                while k > 0 && self.nbits >= 8 {
+                    self.out.push((self.bitbuf & 0xffu64) as u8);
+                    self.bitbuf = self.bitbuf >> 8;
+                    self.nbits -= 8;
+                    k -= 1;
+                    self.stored -= 1;
+                    try self.produced(1);
+                }
+                let have = self.inp.len() - self.pos;
+                if k > have { k = have; }
+                if k > 0 {
+                    pkg::bytes::append(self.out, self.inp[self.pos:self.pos + k]);
+                    self.pos += k;
+                    self.stored -= k;
+                    try self.produced(k);
+                }
+                if self.stored > 0 && self.nbits < 8 && self.pos == self.inp.len() {
+                    if self.eof { throw self.err(ErrorKind::Truncated, "the stream ends inside a stored block"); }
+                    return Step::Input;
+                }
+            } else if self.state == HUFF {
+                let s = try self.codes(goal);
+                if s != Step::Output { return s; }
+            } else if self.state == TRAILER {
+                if !(try self.trailer()) { return Step::Input; }
+            } else if self.state == NEXT {
+                // gzip: another member, or the end.
+                self.refill();
+                if self.avail() == 0 {
+                    if !self.eof { return Step::Input; }
+                    self.state = DONE;
+                    continue;
+                }
+                if self.single {
+                    self.state = DONE;
+                    continue;
+                }
+                self.state = FRAME;
+            } else {
+                self.update_check();
+                return Step::Done;
+            }
+        }
+    }
+
+    /// The literal/length symbols of a Huffman block, until the block
+    /// ends (`Output` with the state moved on), `goal` is reached, or
+    /// more input is needed. The hot loop: the bit buffer lives in
+    /// locals and goes back to `self` at every exit.
+    fn codes(ref self, goal: usize) throws (CompressError) -> Step {
+        let lt = self.lit;
+        let dt = self.dist;
+        let out = self.out;
+        let inp = self.inp;
+        let n = inp.len();
+        let pos = self.pos;
+        let bb = self.bitbuf;
+        let nb = self.nbits as u64;
+        let start = out.len();
+        // One byte past the limit is enough to report it.
+        let room = self.limit - self.total;
+        let stop = if room < (goal - start) as u64 { start + room as usize + 1 } else { goal };
+        let lmask = (1u64 << (LIT_BITS as u64)) - 1;
+        let dmask = (1u64 << (DIST_BITS as u64)) - 1;
+        let result = Step::Output;
+        let fail = "";
+        let kind = ErrorKind::Data;
+        while out.len() < stop {
+            if nb < 48 {
+                while nb <= 56 && pos < n {
+                    bb = bb | ((inp[pos] as u64) << nb);
+                    pos += 1;
+                    nb += 8;
+                }
+                if nb < 48 && !self.eof {
+                    result = Step::Input;
+                    break;
+                }
+            }
+            let e = lt[(bb & lmask) as usize];
+            let l = (e >> 16) as u64;
+            if e >= huffman::LINK {
+                let sb = (l & 0xffu64);
+                e = lt[(e & 0xffffu32) as usize + ((bb >> (LIT_BITS as u64)) & ((1u64 << sb) - 1)) as usize];
+                l = if e == 0u32 { 0u64 } else { LIT_BITS as u64 + (e >> 16) as u64 };
+            }
+            if l == 0 || l > nb {
+                fail = if l == 0 { "invalid Huffman code" } else { "the stream ends inside a block" };
+                kind = if l == 0 { ErrorKind::Data } else { ErrorKind::Truncated };
+                break;
+            }
+            bb = bb >> l;
+            nb -= l;
+            let s = e & 0xffffu32;
+            if s < 256 {
+                out.push(s as u8);
+                continue;
+            }
+            if s == 256 {
+                self.state = BLOCK;
+                break;
+            }
+            if s > 285 {
+                fail = f"invalid length symbol {s}";
+                break;
+            }
+            let k = (s - 257) as usize;
+            let le = LEXTRA[k] as u64;
+            if le > nb {
+                fail = "the stream ends inside a block";
+                kind = ErrorKind::Truncated;
+                break;
+            }
+            let len = LBASE[k] as usize + (bb & ((1u64 << le) - 1)) as usize;
+            bb = bb >> le;
+            nb -= le;
+            if dt.is_empty() {
+                fail = "a match in a block with no distance codes";
+                break;
+            }
+            let de = dt[(bb & dmask) as usize];
+            let dl = (de >> 16) as u64;
+            if de >= huffman::LINK {
+                let sb = (dl & 0xffu64);
+                de = dt[(de & 0xffffu32) as usize + ((bb >> (DIST_BITS as u64)) & ((1u64 << sb) - 1)) as usize];
+                dl = if de == 0u32 { 0u64 } else { DIST_BITS as u64 + (de >> 16) as u64 };
+            }
+            if dl == 0 || dl > nb {
+                fail = if dl == 0 { "invalid Huffman code" } else { "the stream ends inside a block" };
+                kind = if dl == 0 { ErrorKind::Data } else { ErrorKind::Truncated };
+                break;
+            }
+            bb = bb >> dl;
+            nb -= dl;
+            let j = (de & 0xffffu32) as usize;
+            if j > 29 {
+                fail = f"invalid distance symbol {j}";
+                break;
+            }
+            let xe = DEXTRA[j] as u64;
+            if xe > nb {
+                fail = "the stream ends inside a block";
+                kind = ErrorKind::Truncated;
+                break;
+            }
+            let d = DBASE[j] as usize + (bb & ((1u64 << xe) - 1)) as usize;
+            bb = bb >> xe;
+            nb -= xe;
+            if d > out.len() {
+                fail = f"a match reaches {d} bytes back, before the start of the output";
+                kind = ErrorKind::Distance;
+                break;
+            }
+            let from = out.len() - d;
+            if d >= len {
+                let m = pkg::bytes::grow(out, len);
+                let dst: SliceMut<u8> = out[m:m + len];
+                dst.copy_from_slice(out[from:from + len]);
+            } else if d < 4 {
+                for i in 0..len { out.push(out[from + i]); }
+            } else {
+                // Period `d`: each copy doubles what the next can take.
+                let m = pkg::bytes::grow(out, len);
+                let done = 0usize;
+                let span = d;
+                while done < len {
+                    let k = span.min(len - done);
+                    let dst: SliceMut<u8> = out[m + done:m + done + k];
+                    dst.copy_from_slice(out[from:from + k]);
+                    done += k;
+                    span = d * ((done + d) / d);
+                    span = span.min(m + done - from);
+                }
+            }
+        }
+        self.pos = pos;
+        self.bitbuf = bb;
+        self.nbits = nb as u32;
+        if !fail.is_empty() { throw self.err(kind, fail); }
+        try self.produced(out.len() - start);
+        result
+    }
+
+    /// A block header.
+    fn block(ref self) throws (CompressError) {
+        self.last = (try self.bits(1)) == 1u32;
+        let kind = try self.bits(2);
+        if kind == 0u32 {
+            self.align();
+            let len = (try self.bits(16)) as usize;
+            let nlen = (try self.bits(16)) as usize;
+            if len != (!nlen & 0xffff) { throw self.err(ErrorKind::Data, "a stored block's length and its complement differ"); }
+            self.stored = len;
+            self.state = STORED;
+        } else if kind == 1u32 {
+            if self.fixed_lit.is_empty() {
+                let ll: List<u32> = List::from_fn(288, |i| if i < 144 { 8u32 } else if i < 256 { 9u32 } else if i < 280 { 7u32 } else { 8u32 });
+                self.fixed_lit = try huffman::build(ll, LIT_BITS, false) catch _ { panic("fixed code") };
+                self.fixed_dist = try huffman::build(List::filled(32, 5u32), DIST_BITS, false) catch _ { panic("fixed code") };
+            }
+            self.lit = self.fixed_lit;
+            self.dist = self.fixed_dist;
+            self.state = HUFF;
+        } else if kind == 2u32 {
+            try self.dynamic();
+            self.state = HUFF;
+        } else {
+            throw self.err(ErrorKind::Data, "invalid block type 3");
+        }
+    }
+
+    fn dynamic(ref self) throws (CompressError) {
+        let hlit = (try self.bits(5)) as usize + 257;
+        let hdist = (try self.bits(5)) as usize + 1;
+        let hclen = (try self.bits(4)) as usize + 4;
+        if hlit > 286 || hdist > 30 { throw self.err(ErrorKind::Data, f"too many codes ({hlit} lengths, {hdist} distances)"); }
+        let cl: List<u32> = List::filled(19, 0u32);
+        for i in 0..hclen { cl[ORDER[i]] = try self.bits(3); }
+        let ct = try huffman::build(cl, 7, false) catch b { throw self.bad(b, "code length"); };
+        let lens: List<u32> = List::with_capacity(hlit + hdist);
+        while lens.len() < hlit + hdist {
+            if self.nbits < 16 { self.refill(); }
+            let s = try self.sym(ct, 7);
+            if s < 16 {
+                lens.push(s);
+                continue;
+            }
+            let (v, n) = if s == 16 {
+                if lens.is_empty() { throw self.err(ErrorKind::Data, "a repeat code with no length before it"); }
+                (lens[lens.len() - 1], 3 + try self.bits(2))
+            } else if s == 17 {
+                (0u32, 3 + try self.bits(3))
+            } else {
+                (0u32, 11 + try self.bits(7))
+            };
+            if lens.len() + n as usize > hlit + hdist { throw self.err(ErrorKind::Data, "code lengths repeat past their count"); }
+            for _ in 0..n { lens.push(v); }
+        }
+        let ll = lens[0:hlit].to_list();
+        if ll[256] == 0u32 { throw self.err(ErrorKind::Data, "the block has no end-of-block code"); }
+        self.lit = try huffman::build(ll, LIT_BITS, true) catch b { throw self.bad(b, "literal/length"); };
+        let dl = lens[hlit:hlit + hdist].to_list();
+        if dl.iter().all(|l| l == 0u32) {
+            self.dist = List::new();
+        } else {
+            self.dist = try huffman::build(dl, DIST_BITS, true) catch b { throw self.bad(b, "distance"); };
+        }
+    }
+
+    fn bad(self, b: Bad, what: str) -> CompressError {
+        match b {
+            Over => self.err(ErrorKind::Data, f"the {what} code lengths are over-subscribed"),
+            Incomplete => self.err(ErrorKind::Data, f"the {what} code lengths are incomplete"),
+        }
+    }
+
+    /// The frame header; `false` when more input is needed.
+    fn frame(ref self) throws (CompressError) -> bool {
+        self.align();
+        let at = self.offset();
+        // The header's bytes from the bit buffer on, as far as needed.
+        let peek: List<u8> = List::new();
+        let b = self.bitbuf;
+        for _ in 0..self.nbits / 8 {
+            peek.push((b & 0xffu64) as u8);
+            b = b >> 8;
+        }
+        let rest = self.inp[self.pos:self.inp.len()];
+        let n = if self.format == ZLIB {
+            if !self.eof && peek.len() + rest.len() < 6 { return false; }
+            pkg::bytes::append(peek, rest[0:rest.len().min(6)]);
+            try self.zlib_header(peek, at)
+        } else {
+            pkg::bytes::append(peek, rest);
+            let h = try pkg::gzip::parse_header(peek, at, self.eof);
+            let got = h else { return false; };
+            let (hdr, n) = got;
+            if self.header is none { self.header = hdr; }
+            n
+        };
+        // Consume `n` bytes: the bit buffer's, then the input's.
+        let k = 0usize;
+        while k < n && self.nbits >= 8 {
+            self.bitbuf = self.bitbuf >> 8;
+            self.nbits -= 8;
+            k += 1;
+        }
+        self.pos += n - k;
+        self.state = BLOCK;
+        self.last = false;
+        self.member_len = 0;
+        self.crc = Crc32::new();
+        self.adler = Adler32::new();
+        true
+    }
+
+    /// Check a zlib header; its length.
+    fn zlib_header(ref self, h: List<u8>, at: u64) throws (CompressError) -> usize {
+        if h.len() < 2 { throw CompressError::new(ErrorKind::Truncated, at, "the zlib header is cut short"); }
+        let cmf = h[0] as u32;
+        let flg = h[1] as u32;
+        if cmf & 15u32 != 8u32 {
+            throw CompressError::new(ErrorKind::Header, at, f"not a zlib stream: compression method {cmf & 15u32}, not 8 (deflate)");
+        }
+        if (cmf >> 4) > 7u32 { throw CompressError::new(ErrorKind::Header, at, f"not a zlib stream: window size field {cmf >> 4} is over 7"); }
+        if (cmf * 256 + flg) % 31 != 0 { throw CompressError::new(ErrorKind::Header, at, "not a zlib stream: the header check bits are wrong"); }
+        if flg & 0x20u32 == 0 {
+            if self.dict.len() > 0 { throw CompressError::new(ErrorKind::Dictionary, at, "a dictionary was given, but the stream does not use one"); }
+            return 2;
+        }
+        if h.len() < 6 { throw CompressError::new(ErrorKind::Truncated, at, "the zlib header is cut short"); }
+        let want = ((h[2] as u32) << 24) | ((h[3] as u32) << 16) | ((h[4] as u32) << 8) | (h[5] as u32);
+        if self.dict.is_empty() {
+            throw CompressError::new(ErrorKind::Dictionary, at, f"the stream needs a preset dictionary (Adler-32 {want:08x}); pass it with `decode_with_dict`");
+        }
+        let got = Adler32::checksum(self.dict);
+        if got != want {
+            throw CompressError::new(ErrorKind::Dictionary, at, f"wrong dictionary: the stream wants Adler-32 {want:08x}, the one given has {got:08x}");
+        }
+        self.prime();
+        6
+    }
+
+    /// The frame trailer; `false` when more input is needed.
+    fn trailer(ref self) throws (CompressError) -> bool {
+        self.align();
+        if self.format == RAW {
+            self.state = DONE;
+            return true;
+        }
+        let need = if self.format == ZLIB { 4usize } else { 8usize };
+        if self.avail() < need {
+            if !self.eof { return false; }
+            throw self.err(ErrorKind::Truncated, "the stream ends before its trailer");
+        }
+        self.update_check();
+        let at = self.offset();
+        if self.format == ZLIB {
+            let want = 0u32;
+            for _ in 0..4 { want = (want << 8) | (try self.byte()) as u32; }
+            let got = self.adler.finish();
+            if want != got {
+                throw CompressError::new(ErrorKind::Checksum, at, f"Adler-32 mismatch: the trailer says {want:08x}, the data has {got:08x}");
+            }
+            self.state = DONE;
+        } else {
+            let want = 0u32;
+            for i in 0..4 { want = want | ((try self.byte()) as u32 << (8 * i)); }
+            let size = 0u32;
+            for i in 0..4 { size = size | ((try self.byte()) as u32 << (8 * i)); }
+            let got = self.crc.finish();
+            if want != got {
+                throw CompressError::new(ErrorKind::Checksum, at, f"CRC-32 mismatch: the trailer says {want:08x}, the data has {got:08x}");
+            }
+            let len = (self.member_len & 0xffffffffu64) as u32;
+            if size != len {
+                throw CompressError::new(ErrorKind::Checksum, at + 4, f"length mismatch: the trailer says {size} bytes (mod 2^32), the member has {len}");
+            }
+            self.state = NEXT;
+        }
+        true
+    }
+}

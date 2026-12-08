@@ -1,0 +1,12 @@
+Package {
+    name: "compress",
+    version: "0.1.0",
+    nabi_version: "0.1.14",
+    toolchain: "0.1",
+    description: "DEFLATE, zlib and gzip in pure Nabi: one-shot and streaming encoders and decoders, levels 0-9, preset dictionaries, an output limit; a Zstandard decoder",
+    license: "MIT OR Apache-2.0",
+    repository: "https://github.com/nabi-lang/compress",
+    keywords: ["compression", "deflate", "gzip", "zlib", "zstd"],
+    categories: ["compression", "encoding"],
+    deps: {},
+}

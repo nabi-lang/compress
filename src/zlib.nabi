@@ -1,0 +1,211 @@
+//! zlib (RFC 1950): DEFLATE with a two-byte header and an Adler-32
+//! trailer, as in PNG, PDF, git objects and HTTP's `deflate`. A
+//! preset dictionary is named in the header by its Adler-32.
+
+use pkg::adler::Adler32;
+use pkg::inflate::ZLIB;
+use pkg::stream;
+use pkg::stream::{Pull, Push};
+use pkg::{CompressError, Level};
+use core::convert::AsBytes;
+use core::io::{Close, IoError};
+
+/// `data` as a zlib stream.
+///
+/// ```nabi
+/// let text = "abc".repeat(100);
+/// let z = compress::zlib::encode(text);
+/// assert(z.len() < 20);
+/// assert(try! compress::zlib::decode(z) == text.as_bytes().to_list());
+/// ```
+pub fn encode<B: AsBytes>(data: B, level: Level = Level::DEFAULT) -> List<u8> {
+    stream::encode_all(ZLIB, data.byte_slice(), level.get(), header(level.get(), List::new()), List::new())
+}
+
+/// `data` coded with `dict` as the history before it: a decoder given
+/// the same dictionary reads it back. Short inputs that share text
+/// with the dictionary shrink much more.
+///
+/// ```nabi
+/// let dict = "\"name\":\"value\"".as_bytes().to_list();
+/// let z = compress::zlib::encode_with_dict("{\"name\":\"value\"}".as_bytes(), dict);
+/// assert(try! compress::zlib::decode_with_dict(z, dict) == "{\"name\":\"value\"}".as_bytes().to_list());
+/// ```
+pub fn encode_with_dict<B: AsBytes>(data: B, dict: List<u8>, level: Level = Level::DEFAULT) -> List<u8> {
+    stream::encode_all(ZLIB, data.byte_slice(), level.get(), header(level.get(), dict), dict)
+}
+
+/// The data of zlib stream `data`. Bytes after the stream's last
+/// block are an error (`ErrorKind::Trailing`); the output may be at
+/// most `limit` bytes (`ErrorKind::Limit`).
+///
+/// ```nabi
+/// // zlib.compress(b"a") in Python.
+/// assert(try! compress::zlib::decode([0x78u8, 0x9c, 0x4b, 0x04, 0x00, 0x00, 0x62, 0x00, 0x62]) == [97u8]);
+/// ```
+pub fn decode<B: AsBytes>(data: B, limit: u64 = u64::MAX) throws (CompressError) -> List<u8> {
+    try stream::decode_all(ZLIB, data.byte_slice().to_list(), limit, List::new(), true)
+}
+
+/// `decode` for a stream coded with preset dictionary `dict`. A stream
+/// that names a dictionary fails `decode` with `ErrorKind::Dictionary`;
+/// the dictionary given must have the Adler-32 the header names.
+///
+/// ```nabi
+/// let z = compress::zlib::encode_with_dict("hello".as_bytes(), "hello".as_bytes().to_list());
+/// assert(try! compress::zlib::decode_with_dict(z, "hello".as_bytes().to_list()) == "hello".as_bytes().to_list());
+/// ```
+pub fn decode_with_dict<B: AsBytes>(data: B, dict: List<u8>, limit: u64 = u64::MAX) throws (CompressError) -> List<u8> {
+    try stream::decode_all(ZLIB, data.byte_slice().to_list(), limit, dict, true)
+}
+
+/// A streaming zlib decoder over `R`. It may read past the end
+/// of the stream in `R`.
+///
+/// ```nabi
+/// let d = compress::zlib::Decoder::new(core::io::Cursor::new(compress::zlib::encode("ok".as_bytes())));
+/// assert(try! d.read_to_str() == "ok");
+/// ```
+pub struct Decoder<R> {
+    r: R;
+    p: Pull;
+}
+
+impl<R: Read> Decoder<R> {
+    /// A decoder of the stream in `r`.
+    ///
+    /// ```nabi
+    /// let d = compress::zlib::Decoder::new(core::io::Cursor::new([0x78u8, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]));
+    /// assert((try! d.read_to_end()).is_empty());
+    /// ```
+    pub fn new(r: R) -> Decoder<R> { Decoder { r, p: Pull::new(ZLIB, u64::MAX, List::new()) } }
+
+    /// A decoder of a stream coded with preset dictionary `dict`.
+    ///
+    /// ```nabi
+    /// let dict = "abc".as_bytes().to_list();
+    /// let z = compress::zlib::encode_with_dict("abcabc".as_bytes(), dict);
+    /// let d = compress::zlib::Decoder::with_dict(core::io::Cursor::new(z), dict);
+    /// assert(try! d.read_to_str() == "abcabc");
+    /// ```
+    pub fn with_dict(r: R, dict: List<u8>) -> Decoder<R> { Decoder { r, p: Pull::new(ZLIB, u64::MAX, dict) } }
+
+    /// The decoder with an output limit (`ErrorKind::Limit`, read as
+    /// `InvalidData`).
+    ///
+    /// ```nabi
+    /// let z = compress::zlib::encode(List::filled(1000, 0u8));
+    /// let d = compress::zlib::Decoder::new(core::io::Cursor::new(z)).limit(10u64);
+    /// assert((try? d.read_to_end()) is none);
+    /// ```
+    pub fn limit(self, limit: u64) -> Decoder<R> {
+        let d = self;
+        d.p.inf.limit = limit;
+        d
+    }
+
+    /// The underlying stream.
+    ///
+    /// ```nabi
+    /// let d = compress::zlib::Decoder::new(core::io::Cursor::new([0x78u8, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]));
+    /// assert(d.into_inner().position() == 0u64);
+    /// ```
+    pub fn into_inner(self) -> R { self.r }
+}
+
+impl<R: Read> Read for Decoder<R> {
+    fn read(ref self, buf: SliceMut<u8>) throws (IoError) -> usize { try self.p.read(ref self.r, buf) }
+}
+
+/// A streaming zlib encoder into `W`; `finish` ends the stream.
+///
+/// ```nabi
+/// let out: List<u8> = List::new();
+/// let e = compress::zlib::Encoder::new(core::io::Cursor::new(out));
+/// try! e.write_all("abc");
+/// try! e.finish();
+/// assert(try! compress::zlib::decode(out) == "abc".as_bytes().to_list());
+/// ```
+pub struct Encoder<W> {
+    w: W;
+    p: Push;
+}
+
+impl<W: Write> Encoder<W> {
+    /// An encoder into `w`.
+    ///
+    /// ```nabi
+    /// let out: List<u8> = List::new();
+    /// let e = compress::zlib::Encoder::new(core::io::Cursor::new(out), compress::Level::FAST);
+    /// try! e.finish();
+    /// assert(out.len() == 8);
+    /// ```
+    pub fn new(w: W, level: Level = Level::DEFAULT) -> Encoder<W> { Encoder { w, p: Push::new(ZLIB, level.get(), header(level.get(), List::new()), List::new()) } }
+
+    /// An encoder into `w` with preset dictionary `dict`.
+    ///
+    /// ```nabi
+    /// let dict = "abc".as_bytes().to_list();
+    /// let out: List<u8> = List::new();
+    /// let e = compress::zlib::Encoder::with_dict(core::io::Cursor::new(out), dict);
+    /// try! e.write_all("abcabc");
+    /// try! e.finish();
+    /// assert(try! compress::zlib::decode_with_dict(out, dict) == "abcabc".as_bytes().to_list());
+    /// ```
+    pub fn with_dict(w: W, dict: List<u8>, level: Level = Level::DEFAULT) -> Encoder<W> {
+        Encoder { w, p: Push::new(ZLIB, level.get(), header(level.get(), dict), dict) }
+    }
+
+    /// Write the last block and flush `W`.
+    ///
+    /// ```nabi
+    /// let out: List<u8> = List::new();
+    /// let e = compress::zlib::Encoder::new(core::io::Cursor::new(out));
+    /// try! e.finish();
+    /// assert((try! compress::zlib::decode(out)).is_empty());
+    /// ```
+    pub fn finish(ref self) throws (IoError) { try self.p.finish(ref self.w); }
+
+    /// The underlying stream.
+    ///
+    /// ```nabi
+    /// let e = compress::zlib::Encoder::new(core::io::Cursor::new(List::<u8>::new()));
+    /// try! e.finish();
+    /// assert(e.into_inner().inner().len() == 8);
+    /// ```
+    pub fn into_inner(self) -> W { self.w }
+}
+
+impl<W: Write> Write for Encoder<W> {
+    fn write<B: AsBytes>(ref self, buf: B) throws (IoError) -> usize { try self.p.write(ref self.w, buf) }
+
+    /// Code what was written so far, align to a byte boundary (an empty
+    /// stored block, as zlib's sync flush) and flush `W`.
+    fn flush(ref self) throws (IoError) { try self.p.flush(ref self.w); }
+}
+
+/// The header for `level`, naming `dict` when there is one.
+fn header(level: u32, dict: List<u8>) -> List<u8> {
+    let cmf = 0x78u32;
+    let flevel = if level <= 1 { 0u32 } else if level <= 5 { 1u32 } else if level == 6 { 2u32 } else { 3u32 };
+    let flg = flevel << 6;
+    if dict.len() > 0 { flg = flg | 0x20u32; }
+    flg = flg + (31 - (cmf * 256 + flg) % 31) % 31;
+    let out: List<u8> = [cmf as u8, flg as u8];
+    if dict.len() > 0 { pkg::bytes::put_be32(out, Adler32::checksum(dict)); }
+    out
+}
+
+/// Closing the decoder closes the stream under it.
+impl<R: Read + Close> Close for Decoder<R> {
+    fn close(self) throws (IoError) { try self.r.close(); }
+}
+
+/// Closing the encoder finishes the stream, then closes the one under it.
+impl<W: Write + Close> Close for Encoder<W> {
+    fn close(self) throws (IoError) {
+        let e = self;
+        try e.finish();
+        try e.w.close();
+    }
+}

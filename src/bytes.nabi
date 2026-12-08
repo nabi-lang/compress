@@ -1,0 +1,29 @@
+// Byte list helpers.
+
+/// Make room for `n` more bytes at the end of `out`; the old length.
+/// The new bytes hold whatever the storage held: the caller fills them.
+pub(pkg) fn grow(out: List<u8>, n: usize) -> usize {
+    let m = out.len();
+    out.reserve(n);
+    unsafe { out.set_len(m + n) };
+    m
+}
+
+/// Append `src` to `out`.
+pub(pkg) fn append(out: List<u8>, src: Slice<u8>) {
+    let n = src.len();
+    if n == 0 { return; }
+    let m = grow(out, n);
+    let dst: SliceMut<u8> = out[m:m + n];
+    dst.copy_from_slice(src);
+}
+
+/// `x` as 4 little-endian bytes onto `out`.
+pub(pkg) fn put_le32(out: List<u8>, x: u32) {
+    for i in 0..4 { out.push(((x >> (8 * i)) & 0xffu32) as u8); }
+}
+
+/// `x` as 4 big-endian bytes onto `out`.
+pub(pkg) fn put_be32(out: List<u8>, x: u32) {
+    for i in 0..4 { out.push(((x >> (24 - 8 * i)) & 0xffu32) as u8); }
+}

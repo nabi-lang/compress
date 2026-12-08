@@ -1,0 +1,126 @@
+// Encoder and Decoder over streams: chunk sizes, flush, large inputs.
+
+use sup::{Trickle, expect, lcg_bytes, lcg_text};
+use pkg::{Level, deflate, gzip, zlib};
+use core::io::Cursor;
+
+#[test]
+fn decoder_every_chunk_size() {
+    let data = lcg_text(3000, 21);
+    let z = gzip::encode(data);
+    for step in 1..z.len() + 1 {
+        let got = try! gzip::Decoder::new(Trickle::new(z, step)).read_to_end();
+        expect(got == data, f"step {step}");
+    }
+}
+
+#[test]
+fn decoder_small_reads() {
+    let data = lcg_text(70000, 22);
+    let d = zlib::Decoder::new(Cursor::new(zlib::encode(data)));
+    let out: List<u8> = List::new();
+    let buf: List<u8> = List::filled(7, 0u8);
+    loop {
+        let n = try! d.read(buf[0:7]);
+        if n == 0 { break; }
+        for b in buf[0:n] { out.push(b); }
+    }
+    expect(out == data, "7-byte reads");
+    let empty: List<u8> = List::new();
+    expect(try! d.read(empty[0:0]) == 0, "empty read");
+}
+
+#[test]
+fn encoder_every_write_size() {
+    let data = lcg_text(2000, 23);
+    for step in [1usize, 2, 3, 7, 64, 1000, 2000] {
+        let out: List<u8> = List::new();
+        let e = zlib::Encoder::new(Cursor::new(out));
+        let i = 0usize;
+        while i < data.len() {
+            let k = step.min(data.len() - i);
+            try! e.write_all(data[i:i + k]);
+            i += k;
+        }
+        try! e.finish();
+        expect(out == zlib::encode(data), f"writes of {step} make the one-shot bytes");
+    }
+}
+
+#[test]
+fn flush_makes_a_readable_prefix() {
+    let out: List<u8> = List::new();
+    let e = deflate::Encoder::new(Cursor::new(out));
+    let sent: List<u8> = List::new();
+    for round in 0..5 {
+        let piece = lcg_text(100 + round * 3000, round as u64);
+        try! e.write_all(piece);
+        for b in piece { sent.push(b); }
+        try! e.flush();
+        // Everything written so far decodes from what `out` holds.
+        let got: List<u8> = List::new();
+        let d = deflate::Decoder::new(Cursor::new(out[0:out.len()].to_list()));
+        let buf: List<u8> = List::filled(4096, 0u8);
+        loop {
+            let n = try d.read(buf[0:4096]) catch _ { 0 };
+            if n == 0 { break; }
+            for b in buf[0:n] { got.push(b); }
+        }
+        expect(got == sent, f"round {round}");
+        expect(out[out.len() - 4:out.len()].to_list() == [0u8, 0, 255, 255], "sync flush marker");
+    }
+    try! e.finish();
+    expect(try! deflate::decode(out) == sent, "finished");
+}
+
+#[test]
+fn large_streams() {
+    let data = lcg_text(1500000, 31);
+    for b in lcg_bytes(300000, 32) { data.push(b); }
+    for lv in [0u32, 1, 6] {
+        let out: List<u8> = List::new();
+        let e = gzip::Encoder::new(Cursor::new(out), Level::new(lv));
+        let i = 0usize;
+        while i < data.len() {
+            let k = 50000usize.min(data.len() - i);
+            try! e.write_all(data[i:i + k]);
+            i += k;
+        }
+        try! e.finish();
+        let back = try! gzip::Decoder::new(Trickle::new(out, 65536)).read_to_end();
+        expect(back == data, f"level {lv}");
+        expect(try! gzip::decode(out) == data, f"level {lv} one-shot");
+    }
+}
+
+#[test]
+fn write_after_finish_fails() {
+    let e = gzip::Encoder::new(Cursor::new(List::<u8>::new()));
+    try! e.finish();
+    let failed = false;
+    try e.write_all("late") catch _ { failed = true; };
+    expect(failed, "write after finish");
+    try! e.finish();
+}
+
+#[test]
+fn gzip_members_streamed() {
+    let z = gzip::encode("one ".as_bytes());
+    for b in gzip::encode_with("two".as_bytes(), gzip::Header::new().with_name("2")) { z.push(b); }
+    expect(try! gzip::Decoder::new(Trickle::new(z, 3)).read_to_str() == "one two", "both members");
+    let first = gzip::Decoder::new(Cursor::new(z)).single_member();
+    expect(try! first.read_to_str() == "one ", "first member only");
+}
+
+#[test]
+fn close_finishes_and_closes() {
+    let path = "target/close-test.gz";
+    let d = lcg_text(100000, 3);
+    let e = gzip::Encoder::new(try! std::fs::create(path));
+    try! e.write_all(d);
+    try! e.close();
+    let r = gzip::Decoder::new(try! std::fs::open(path));
+    expect(try! r.read_to_end() == d, "file round trip");
+    try! r.close();
+    try! std::fs::remove_file(path);
+}

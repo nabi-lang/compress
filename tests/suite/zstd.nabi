@@ -1,0 +1,102 @@
+// The zstd command line tool's output (tests/zstd.txt, tests/large.zst)
+// decoded one-shot and streamed, and broken frames.
+
+use sup::{Trickle, expect, lcg_bytes, lcg_text, unhex};
+use pkg::{ErrorKind, zstd};
+use std::fs;
+
+fn cases() -> List<(str, List<u8>, List<u8>)> {
+    let text = try fs::read_to_str("tests/zstd.txt") catch e { panic(f"{e}"); };
+    let out: List<(str, List<u8>, List<u8>)> = List::new();
+    let prev: List<u8> = List::new();
+    for line in text.lines() {
+        if line.starts_with("#") || line.is_empty() { continue; }
+        let parts = line.split(" ").to_list();
+        let f = parts[1];
+        let data = if f == "=" {
+            prev
+        } else if f.starts_with("text:") {
+            let g = f.split(":").to_list();
+            lcg_text(try! g[1].parse::<usize>(), try! g[2].parse::<u64>())
+        } else {
+            unhex(f)
+        };
+        prev = data;
+        out.push((parts[0], data, unhex(parts[2])));
+    }
+    out
+}
+
+fn kind_of(z: List<u8>) -> ErrorKind | none {
+    _ = try zstd::decode(z) catch e { return e.kind; };
+    none
+}
+
+#[test]
+fn zstd_cli_vectors() {
+    let n = 0;
+    for (name, data, z) in cases() {
+        let got = try zstd::decode(z) catch e { panic(f"{name}: {e}"); };
+        expect(got == data, name);
+        for s in [1usize, 13, 4096] {
+            let r = zstd::Decoder::new(Trickle::new(z, s));
+            let got2 = try r.read_to_end() catch e { panic(f"{name} streamed by {s}: {e}"); };
+            expect(got2 == data, f"{name} streamed by {s}");
+        }
+        n += 1;
+    }
+    expect(n > 60, "vectors read");
+}
+
+#[test]
+fn zstd_large_file() {
+    let z = try! fs::read("tests/large.zst");
+    let want = lcg_text(262144, 7);
+    for b in lcg_bytes(32768, 8) { want.push(b); }
+    for _ in 0..300000 { want.push(0u8); }
+    expect(try! zstd::decode(z) == want, "one-shot");
+    let r = zstd::Decoder::new(Trickle::new(z, 1000));
+    expect(try! r.read_to_end() == want, "streamed");
+}
+
+#[test]
+fn zstd_errors() {
+    // Text at level 19, with a checksum: Huffman literals, FSE tables.
+    let (name, data, z) = cases()[45];
+    expect(name == "z6-19", name);
+    // Every truncation fails.
+    for n in 0..z.len() {
+        if n == 0 { continue; }
+        let k = kind_of(z[0:n].to_list());
+        expect(k is ErrorKind, f"cut at {n} decoded");
+    }
+    // Byte flips fail or decode to the same data; checksums catch the rest.
+    let caught = 0usize;
+    for i in 0..z.len() {
+        let c = z.clone();
+        c[i] = c[i] ^ 0x10u8;
+        let got = try zstd::decode(c) catch _ { caught += 1; continue; };
+        expect(got == data, f"flip at {i} decoded to other data");
+    }
+    expect(caught * 10 >= z.len() * 9, f"{caught} of {z.len()} flips caught");
+    expect(kind_of([1u8, 2, 3, 4, 5]) == ErrorKind::Header, "bad magic");
+    expect((try? zstd::decode(z, (data.len() - 1) as u64)) is none, "limit");
+    expect(try! zstd::decode(z, data.len() as u64) == data, "limit met exactly");
+    _ = try zstd::decode(z, 10u64) catch e {
+        expect(e.kind == ErrorKind::Limit, f"{e}");
+        return;
+    };
+    panic("no limit error");
+}
+
+#[test]
+fn zstd_messages() {
+    // A frame naming a dictionary.
+    let z: List<u8> = [0x28u8, 0xb5, 0x2f, 0xfd, 0x21, 0x07, 0x00];
+    let e = try zstd::decode(z) catch e {
+        expect(e.kind == ErrorKind::Dictionary, f"{e}");
+        expect(f"{e}".contains("dictionary 7"), f"{e}");
+        return;
+    };
+    panic(f"decoded {e.len()} bytes");
+}

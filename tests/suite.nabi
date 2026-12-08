@@ -1,0 +1,113 @@
+//! Tests: CPython zlib / gzip fixtures (tests/vectors.txt, tests/large.gz),
+//! zstd's output (tests/zstd.txt, tests/large.zst), hand-made streams,
+//! errors, streaming in every chunk size, and random round trips at
+//! every level.
+
+mod errors;
+mod roundtrip;
+mod stream;
+mod vectors;
+mod zstd;
+
+use core::io::IoError;
+
+pub fn expect(ok: bool, what: str) {
+    if !ok { panic(f"check failed: {what}"); }
+}
+
+pub fn unhex(h: str) -> List<u8> {
+    let out: List<u8> = List::with_capacity(h.len() / 2);
+    if h == "-" { return out; }
+    let b = h.as_bytes();
+    let i = 0usize;
+    while i + 1 < b.len() {
+        out.push(nib(b[i]) * 16 + nib(b[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+fn nib(c: u8) -> u8 { if c >= 97u8 { c - 87u8 } else { c - 48u8 } }
+
+fn step(x: u64) -> u64 { x.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64) }
+
+/// tests/gen/words.py's `lcg_text`.
+pub fn lcg_text(n: usize, seed: u64) -> List<u8> {
+    let words = "the of and to in is was that for it as with be by on not he this are or his from at which but have an they you were her she all one their there been has more would will".split(" ").to_list();
+    let x = seed;
+    let out: List<u8> = List::with_capacity(n + 16);
+    while out.len() < n {
+        x = step(x);
+        for b in words[((x >> 33) % words.len() as u64) as usize].as_bytes() { out.push(b); }
+        out.push(if (x >> 20) % 13 == 0 { 46u8 } else { 32u8 });
+    }
+    out.truncate(n);
+    out
+}
+
+/// tests/gen/words.py's `lcg_bytes`.
+pub fn lcg_bytes(n: usize, seed: u64) -> List<u8> {
+    let x = seed;
+    let out: List<u8> = List::with_capacity(n);
+    for _ in 0..n {
+        x = step(x);
+        out.push(((x >> 56) & 255) as u8);
+    }
+    out
+}
+
+/// A reader that hands out at most `step` bytes a call.
+pub struct Trickle {
+    data: List<u8>;
+    pos: usize;
+    step: usize;
+}
+
+impl Trickle {
+    pub fn new(data: List<u8>, step: usize) -> Trickle { Trickle { data, pos: 0, step } }
+}
+
+impl Read for Trickle {
+    fn read(ref self, buf: SliceMut<u8>) throws (IoError) -> usize {
+        let k = (self.data.len() - self.pos).min(self.step).min(buf.len());
+        let s: SliceMut<u8> = buf[0:k];
+        s.copy_from_slice(self.data[self.pos:self.pos + k]);
+        self.pos += k;
+        k
+    }
+}
+
+/// LSB-first bits, to hand-make streams.
+pub struct Bw {
+    pub out: List<u8>;
+    acc: u64;
+    n: u64;
+}
+
+impl Bw {
+    pub fn new() -> Bw { Bw { out: List::new(), acc: 0, n: 0 } }
+
+    /// `v`'s low `k` bits, least significant first.
+    pub fn put(ref self, v: u64, k: u64) {
+        self.acc = self.acc | (v << self.n);
+        self.n += k;
+        while self.n >= 8 {
+            self.out.push((self.acc & 255) as u8);
+            self.acc = self.acc >> 8;
+            self.n -= 8;
+        }
+    }
+
+    /// A Huffman code `code` of `k` bits, most significant first.
+    pub fn code(ref self, code: u64, k: u64) {
+        for i in 0..k { self.put((code >> (k - 1 - i)) & 1, 1); }
+    }
+
+    pub fn done(ref self) -> List<u8> {
+        if self.n > 0 {
+            let k = 8 - self.n;
+            self.put(0, k);
+        }
+        self.out
+    }
+}

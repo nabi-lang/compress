@@ -1,0 +1,80 @@
+// Encode and decode throughput on 1 MiB of text-like data and on
+// random bytes, in MB/s of uncompressed data.
+
+use pkg::{Level, gzip};
+use core::bench::Bench;
+use core::hint::black_box;
+
+fn text(n: usize) -> List<u8> {
+    let words = "the of and to in is was that for it as with be by on not he this are or his from at which but have an they you were her she all one their there been has more would will".split(" ").to_list();
+    let x = 1u64;
+    let d: List<u8> = List::with_capacity(n + 16);
+    while d.len() < n {
+        x = x.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+        for b in words[((x >> 33) % words.len() as u64) as usize].as_bytes() { d.push(b); }
+        d.push(if (x >> 20) % 13 == 0 { 46u8 } else { 32u8 });
+    }
+    d.truncate(n);
+    d
+}
+
+fn noise(n: usize) -> List<u8> {
+    let x = 7u64;
+    List::from_fn(n, [ref x] |_| {
+        x = x.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+        (x >> 56) as u8
+    })
+}
+
+#[bench]
+fn decode_text(b: Bench) {
+    let d = text(1048576);
+    let z = gzip::encode(d);
+    b.set_bytes(d.len() as i64);
+    b.iter(|| try! gzip::decode(black_box(z)));
+}
+
+#[bench]
+fn encode_text_fast(b: Bench) {
+    let d = text(1048576);
+    b.set_bytes(d.len() as i64);
+    b.iter(|| gzip::encode(black_box(d), Level::FAST));
+}
+
+#[bench]
+fn encode_text_default(b: Bench) {
+    let d = text(1048576);
+    b.set_bytes(d.len() as i64);
+    b.iter(|| gzip::encode(black_box(d)));
+}
+
+#[bench]
+fn encode_text_best(b: Bench) {
+    let d = text(1048576);
+    b.set_bytes(d.len() as i64);
+    b.iter(|| gzip::encode(black_box(d), Level::BEST));
+}
+
+#[bench]
+fn encode_noise(b: Bench) {
+    let d = noise(1048576);
+    b.set_bytes(d.len() as i64);
+    b.iter(|| gzip::encode(black_box(d)));
+}
+
+#[bench]
+fn decode_stored(b: Bench) {
+    let d = noise(1048576);
+    let z = gzip::encode(d, Level::NONE);
+    b.set_bytes(d.len() as i64);
+    b.iter(|| try! gzip::decode(black_box(z)));
+}
+
+#[bench]
+fn decode_zstd(b: Bench) {
+    // 600 KB of text, noise and zeros from `zstd -19`.
+    let z = try std::fs::read("tests/large.zst") catch e { panic(f"{e}"); };
+    let n = try! pkg::zstd::decode(z).len();
+    b.set_bytes(n as i64);
+    b.iter(|| try! pkg::zstd::decode(black_box(z)));
+}
