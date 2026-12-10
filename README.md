@@ -21,7 +21,7 @@ and the zstd decoder against the `zstd` tool.
 nabi add compress
 ```
 
-Needs Nabi 0.1.14 or later. Pure Nabi: every target works, wasm included.
+Needs Nabi 0.2 or later. Pure Nabi: every target works, wasm included.
 
 ## Usage
 
