@@ -89,13 +89,13 @@ assert(try! compress::zstd::decode(z) == "hello".as_bytes().to_list());
 Throughput of uncompressed data, 1 MiB of word-like text, `nabi bench`
 on an Apple M-series Mac:
 
-| | MiB/s |
-|---|---:|
-| gzip decode | 187 |
-| gzip encode, level 1 | 58 |
-| gzip encode, level 6 | 11 |
-| gzip encode, level 9 | 4 |
-| zstd decode (`zstd -19` output) | 180 |
+|                                 | MiB/s |
+| ------------------------------- | ----: |
+| gzip decode                     |   187 |
+| gzip encode, level 1            |    58 |
+| gzip encode, level 6            |    11 |
+| gzip encode, level 9            |     4 |
+| zstd decode (`zstd -19` output) |   180 |
 
 On this text the output is no larger than zlib's at the same level.
 
